@@ -1,5 +1,7 @@
 # Sports Odds Streaming: Kafka → Databricks Lakehouse
 
+[![CI](https://github.com/jharaghwendra/sports-odds-kafka-databricks/actions/workflows/ci.yml/badge.svg)](https://github.com/jharaghwendra/sports-odds-kafka-databricks/actions/workflows/ci.yml)
+
 A near-real-time data platform for **sports live-betting data**. Live match events and live odds are streamed through **Apache Kafka (Confluent Cloud)** and processed with **Databricks Lakeflow Declarative Pipelines** into a **Delta Lake Bronze / Silver / Gold** medallion architecture on **Unity Catalog**. The project is deployed as code with **Databricks Asset Bundles** and **GitHub Actions**.
 
 > 🚧 **Status: in progress.** This is a portfolio project. See the [roadmap](#roadmap) for what is built and what is planned.
@@ -54,7 +56,7 @@ flowchart LR
 | Processing | Databricks Lakeflow Declarative Pipelines, Spark Structured Streaming (serverless) |
 | Storage & governance | Delta Lake, Unity Catalog |
 | Orchestration | Databricks Jobs |
-| Deployment | Databricks Asset Bundles, GitHub Actions |
+| Deployment & CI | Databricks Asset Bundles, GitHub Actions |
 | Serving | Databricks SQL warehouse, AI/BI dashboards |
 | Language | Python 3.12, SQL |
 
@@ -125,7 +127,7 @@ python -m ruff check .      # lint
 - [x] Connectivity validated: Confluent Cloud → Databricks serverless
 - [x] Synthetic producer: realistic match simulation, reliable delivery, reproducible seeds, fault injection
 - [x] Contract and unit tests (pytest)
-- [ ] CI with GitHub Actions
+- [x] CI with GitHub Actions (lint, format, tests on Python 3.10 and 3.12)
 - [ ] Databricks Asset Bundle (dev / prod targets)
 - [ ] Bronze ingestion from Kafka
 - [ ] Silver validation, deduplication and quarantine

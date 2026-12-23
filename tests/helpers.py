@@ -58,25 +58,29 @@ def records_for_fixture(records: list[OutgoingRecord], fixture_id: str) -> list[
     return result
 
 
-class FixedChoiceRandom(Random):
-    """A Random whose choice() always returns one given value. Used to force a specific fault type."""
+# The two fake random generators below are plain classes on purpose, not subclasses of random.Random.
+# On Python 3.10, random.Random subclasses pass their constructor arguments to the seed, so
+# ScriptedRandom([0.0]) failed with "TypeError: unhashable type: 'list'" (Python 3.11+ ignores them).
+# The fault functions only call rng.choice() or rng.random(), so a small stand-in class is enough.
+
+
+class FixedChoiceRandom:
+    """Stand-in random generator whose choice() always returns one given value. Forces a specific fault type."""
 
     def __init__(self, forced_choice: str) -> None:
-        super().__init__(0)
         self.forced_choice = forced_choice
 
     def choice(self, options):
         return self.forced_choice
 
 
-class ScriptedRandom(Random):
-    """A Random whose random() returns scripted values first, then 0.99 (meaning 'no fault').
+class ScriptedRandom:
+    """Stand-in random generator whose random() returns scripted values first, then 0.99 (meaning 'no fault').
 
     Example: ScriptedRandom([0.0]) makes the FIRST check fire (0.0 < any rate) and every later check not fire.
     """
 
     def __init__(self, scripted_values: list[float]) -> None:
-        super().__init__(0)
         self.scripted_values = list(scripted_values)
 
     def random(self) -> float:
