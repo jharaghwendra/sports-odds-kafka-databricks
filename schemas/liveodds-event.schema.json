@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Synthetic processed live-odds event",
+  "type": "object",
+  "required": ["event_id", "event_type", "schema_version", "fixture_id", "market_id", "market_type", "selection_id", "selection_name", "decimal_price", "is_active", "provider_event_time", "producer_sequence"],
+  "properties": {
+    "event_id": {"type": "string", "minLength": 1},
+    "event_type": {"const": "liveodds"},
+    "schema_version": {"const": "1.0"},
+    "fixture_id": {"type": "string", "minLength": 1},
+    "market_id": {"type": "string", "minLength": 1},
+    "market_type": {"type": "string"},
+    "selection_id": {"type": "string", "minLength": 1},
+    "selection_name": {"type": "string"},
+    "decimal_price": {"type": "number", "exclusiveMinimum": 1},
+    "is_active": {"type": "boolean"},
+    "suspension_reason": {"type": ["string", "null"]},
+    "provider_event_time": {"type": "string", "format": "date-time"},
+    "producer_sequence": {"type": "integer", "minimum": 1}
+  },
+  "additionalProperties": false
+}
+
