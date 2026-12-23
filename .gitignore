@@ -1,0 +1,43 @@
+# --- Local working notes (never pushed) ---
+scratch/
+
+# --- Secrets & credentials (never commit) ---
+.env
+.env.*
+!.env.example
+api-key*.txt
+*.pem
+*.key
+*.p12
+*.jks
+secrets/
+.databrickscfg
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# --- Databricks Asset Bundles ---
+.databricks/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# --- Archives ---
+*.rar
+*.zip
