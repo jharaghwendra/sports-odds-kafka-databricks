@@ -1,0 +1,236 @@
+"""Unit tests for producer/faults.py: every fault type, with controlled random numbers."""
+
+from __future__ import annotations
+
+import json
+from random import Random
+
+import pytest
+
+from producer.faults import (
+    FaultSummary,
+    add_duplicates,
+    apply_faults,
+    delay_late_records,
+    make_invalid,
+    swap_nearby_records,
+)
+from tests.helpers import FixedChoiceRandom, ScriptedRandom, make_records
+
+
+def first_record_of_type(event_type: str):
+    """Return a fresh record of the given event type (livegame or liveodds)."""
+    for record in make_records(fixture_count=1, steps=1):
+        if record.payload["event_type"] == event_type:
+            return record
+    raise AssertionError(f"no {event_type} record found")
+
+
+def event_ids(records) -> list[str]:
+    ids = []
+    for record in records:
+        ids.append(record.payload["event_id"])
+    return ids
+
+
+# ---------- no faults ----------
+
+
+def test_zero_rates_change_nothing():
+    records = make_records(fixture_count=2, steps=3)
+    original_ids = event_ids(records)
+
+    result, summary = apply_faults(
+        records, Random(1), invalid_rate=0, duplicate_rate=0, late_rate=0, out_of_order_rate=0, late_shift=8
+    )
+
+    assert event_ids(result) == original_ids
+    assert summary.invalid_total() == 0
+    assert summary.duplicates == 0
+    assert summary.late == 0
+    assert summary.reordered == 0
+    for record in result:
+        assert record.faults == []
+
+
+# ---------- invalid records ----------
+
+
+def test_missing_fixture_id():
+    record = first_record_of_type("livegame")
+    make_invalid(record, FixedChoiceRandom("missing_fixture_id"))
+    assert "fixture_id" not in record.payload
+    assert record.faults == ["missing_fixture_id"]
+
+
+def test_missing_fixture_id_keeps_the_kafka_key():
+    record = first_record_of_type("liveodds")
+    make_invalid(record, FixedChoiceRandom("missing_fixture_id"))
+    assert record.key == "fixture-0001"
+
+
+def test_wrong_schema_version():
+    record = first_record_of_type("liveodds")
+    make_invalid(record, FixedChoiceRandom("wrong_schema_version"))
+    assert record.payload["schema_version"] == "0.9"
+
+
+def test_invalid_json_cannot_be_parsed():
+    record = first_record_of_type("livegame")
+    make_invalid(record, FixedChoiceRandom("invalid_json"))
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(record.value_text())
+
+
+def test_negative_clock():
+    record = first_record_of_type("livegame")
+    make_invalid(record, FixedChoiceRandom("negative_clock"))
+    assert record.payload["clock_seconds"] < 0
+
+
+def test_unknown_status():
+    record = first_record_of_type("livegame")
+    make_invalid(record, FixedChoiceRandom("unknown_status"))
+    assert record.payload["status"] == "unknown"
+
+
+def test_non_positive_price():
+    record = first_record_of_type("liveodds")
+    make_invalid(record, FixedChoiceRandom("non_positive_price"))
+    assert record.payload["decimal_price"] <= 0
+
+
+def test_invalid_rate_of_one_breaks_every_record():
+    records = make_records(fixture_count=2, steps=3)
+    result, summary = apply_faults(
+        records, Random(1), invalid_rate=1.0, duplicate_rate=0, late_rate=0, out_of_order_rate=0, late_shift=8
+    )
+    assert summary.invalid_total() == len(result)
+    for record in result:
+        assert len(record.faults) == 1
+
+
+# ---------- duplicates ----------
+
+
+def test_duplicate_is_an_exact_copy_sent_right_after_the_original():
+    records = make_records(fixture_count=1, steps=2)
+    summary = FaultSummary()
+
+    result = add_duplicates(records, Random(1), duplicate_rate=1.0, summary=summary)
+
+    assert len(result) == 2 * len(records)
+    assert summary.duplicates == len(records)
+    for index in range(0, len(result), 2):
+        original = result[index]
+        duplicate = result[index + 1]
+        assert duplicate.value_text() == original.value_text()
+        assert "duplicate" in duplicate.faults
+        assert "duplicate" not in original.faults
+
+
+def test_duplicate_payload_is_a_separate_copy():
+    records = make_records(fixture_count=1, steps=1)
+    result = add_duplicates(records, Random(1), duplicate_rate=1.0, summary=FaultSummary())
+
+    original_livegame = result[0]
+    duplicate_livegame = result[1]
+    duplicate_livegame.payload["score"]["home"] = 99
+
+    assert original_livegame.payload["score"]["home"] == 0
+
+
+# ---------- late records ----------
+
+
+def test_late_record_is_released_after_the_shift():
+    records = make_records(fixture_count=1, steps=3)  # 12 records
+    ids_before = event_ids(records)
+    summary = FaultSummary()
+
+    # Only the first random() check fires: record 0 is held back by 3 positions.
+    result = delay_late_records(records, ScriptedRandom([0.0]), late_rate=0.5, late_shift=3, summary=summary)
+
+    ids_after = event_ids(result)
+    expected_order = [ids_before[1], ids_before[2], ids_before[3], ids_before[0]] + ids_before[4:]
+    assert ids_after == expected_order
+    assert summary.late == 1
+    assert "late" in result[3].faults
+
+
+def test_late_record_near_the_end_is_sent_last():
+    records = make_records(fixture_count=1, steps=1)  # 4 records
+    ids_before = event_ids(records)
+
+    # Checks for records 0, 1, 2 do not fire; record 3 (the last) is held back.
+    result = delay_late_records(
+        records, ScriptedRandom([0.99, 0.99, 0.99, 0.0]), late_rate=0.5, late_shift=10, summary=FaultSummary()
+    )
+
+    assert event_ids(result) == ids_before
+
+
+def test_late_faults_keep_every_record():
+    records = make_records(fixture_count=3, steps=5)
+    ids_before = sorted(event_ids(records))
+
+    result, summary = apply_faults(
+        records, Random(5), invalid_rate=0, duplicate_rate=0, late_rate=0.2, out_of_order_rate=0, late_shift=12
+    )
+
+    assert sorted(event_ids(result)) == ids_before
+    assert summary.late > 0
+
+
+# ---------- reordered records ----------
+
+
+def test_reordering_keeps_every_record():
+    records = make_records(fixture_count=2, steps=5)
+    ids_before = sorted(event_ids(records))
+    summary = FaultSummary()
+
+    swap_nearby_records(records, Random(3), out_of_order_rate=0.2, summary=summary)
+
+    assert sorted(event_ids(records)) == ids_before
+    assert summary.reordered == int(len(records) * 0.2)
+
+
+def test_reordering_changes_the_order():
+    records = make_records(fixture_count=2, steps=5)
+    ids_before = event_ids(records)
+
+    swap_nearby_records(records, Random(3), out_of_order_rate=0.2, summary=FaultSummary())
+
+    assert event_ids(records) != ids_before
+    reordered_count = 0
+    for record in records:
+        if "reordered" in record.faults:
+            reordered_count = reordered_count + 1
+    assert reordered_count > 0
+
+
+def test_same_seed_gives_same_faults():
+    first, first_summary = apply_faults(
+        make_records(),
+        Random(9),
+        invalid_rate=0.1,
+        duplicate_rate=0.1,
+        late_rate=0.1,
+        out_of_order_rate=0.1,
+        late_shift=48,
+    )
+    second, second_summary = apply_faults(
+        make_records(),
+        Random(9),
+        invalid_rate=0.1,
+        duplicate_rate=0.1,
+        late_rate=0.1,
+        out_of_order_rate=0.1,
+        late_shift=48,
+    )
+
+    assert first_summary == second_summary
+    for index in range(len(first)):
+        assert first[index].value_text() == second[index].value_text()
+        assert first[index].faults == second[index].faults

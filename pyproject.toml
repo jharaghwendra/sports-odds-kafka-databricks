@@ -27,6 +27,10 @@ sports-producer = "producer.cli:main"
 [tool.setuptools]
 packages = ["producer"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
 [tool.ruff]
 line-length = 120
 target-version = "py310"
@@ -36,3 +40,8 @@ target-version = "py310"
 # Rules that push comprehensions/lambdas (C4, PERF) are intentionally not enabled:
 # the code favours explicit, readable loops.
 select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# Databricks notebooks: spark/dbutils/display are provided by the runtime (F821),
+# imports live in the cell that uses them (E402), and markdown cells can be long (E501).
+"notebooks/**" = ["F821", "E402", "E501"]
