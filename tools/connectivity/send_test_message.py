@@ -1,0 +1,101 @@
+"""Phase 0 connectivity check: publish test messages to Confluent Cloud.
+
+Reads credentials from a local, git-ignored ``.env`` (see ``.env.example``),
+verifies authentication and topic metadata, publishes N small JSON messages and
+reports the partition/offset of each delivery. Never prints credentials.
+
+Usage:
+    python tools/connectivity/send_test_message.py --count 3
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import uuid
+from datetime import datetime, timezone
+
+from confluent_kafka import KafkaError, KafkaException, Message, Producer
+from dotenv import load_dotenv
+
+REQUIRED_ENV = ("KAFKA_BOOTSTRAP_SERVERS", "KAFKA_API_KEY", "KAFKA_API_SECRET")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--topic", default=None, help="Defaults to KAFKA_CONNECTIVITY_TOPIC or connectivity.test")
+    parser.add_argument("--count", type=int, default=3)
+    parser.add_argument("--timeout", type=float, default=30.0, help="Seconds to wait for metadata and delivery")
+    return parser.parse_args()
+
+
+def build_config() -> dict[str, str | bool | int]:
+    missing = [name for name in REQUIRED_ENV if not os.getenv(name)]
+    if missing:
+        raise SystemExit(f"Missing environment variables: {', '.join(missing)}. Copy .env.example to .env and fill it in.")
+    return {
+        "bootstrap.servers": os.environ["KAFKA_BOOTSTRAP_SERVERS"],
+        "security.protocol": "SASL_SSL",
+        "sasl.mechanisms": "PLAIN",
+        "sasl.username": os.environ["KAFKA_API_KEY"],
+        "sasl.password": os.environ["KAFKA_API_SECRET"],
+        "client.id": "sports-odds-connectivity-check",
+        "acks": "all",
+        "enable.idempotence": True,
+        "message.timeout.ms": 30000,
+    }
+
+
+def main() -> int:
+    load_dotenv()
+    args = parse_args()
+    topic = args.topic or os.getenv("KAFKA_CONNECTIVITY_TOPIC", "connectivity.test")
+    producer = Producer(build_config())
+
+    # 1. Authentication + topic existence (fails fast on bad key/secret or wrong bootstrap).
+    try:
+        metadata = producer.list_topics(timeout=args.timeout)
+    except KafkaException as exc:
+        print(f"[FAIL] Could not fetch cluster metadata: {exc}", file=sys.stderr)
+        return 1
+    if topic not in metadata.topics:
+        print(f"[FAIL] Authenticated, but topic '{topic}' does not exist. Create it in Confluent Cloud.", file=sys.stderr)
+        return 1
+    partitions = len(metadata.topics[topic].partitions)
+    print(f"[OK] Authenticated; topic '{topic}' found with {partitions} partition(s).")
+
+    # 2. Publish and confirm every delivery.
+    check_id = str(uuid.uuid4())
+    results: list[tuple[bool, str]] = []
+
+    def on_delivery(err: KafkaError | None, msg: Message) -> None:
+        if err is not None:
+            results.append((False, str(err)))
+        else:
+            results.append((True, f"partition={msg.partition()} offset={msg.offset()}"))
+
+    for seq in range(1, args.count + 1):
+        value = {
+            "check_id": check_id,
+            "seq": seq,
+            "sent_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "source": "local-connectivity-check",
+        }
+        producer.produce(topic, key=f"connectivity-{seq}", value=json.dumps(value), on_delivery=on_delivery)
+    remaining = producer.flush(args.timeout)
+
+    for ok, detail in results:
+        print(f"[{'OK' if ok else 'FAIL'}] {detail}")
+    failed = sum(1 for ok, _ in results if not ok) + remaining
+    if failed:
+        print(f"[FAIL] {failed} of {args.count} message(s) not delivered.", file=sys.stderr)
+        return 1
+    print(f"[OK] Delivered {args.count} message(s). check_id={check_id}")
+    print("     Use this check_id to find the messages in the Databricks notebook.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
