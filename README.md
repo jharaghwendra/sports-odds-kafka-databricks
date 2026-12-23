@@ -32,13 +32,21 @@ flowchart LR
     G --> BI
 ```
 
+Tables live in one Unity Catalog catalog per environment (`sports_odds_dev`, `sports_odds_prod`), with one schema
+per layer:
+
 | Layer | Tables | Purpose |
 |---|---|---|
-| **Bronze** | `bronze_sports_events` | Append-only Kafka envelope (topic, partition, offset, key) plus raw payload, kept for replay and audit |
-| **Silver** | `silver_livegame_events`, `silver_liveodds_events`, `silver_sports_events_quarantine` | Typed, contract-validated, deduplicated events; invalid records quarantined with a reason, never silently dropped |
-| **Gold** | `gold_live_fixture_current`, `gold_live_odds_current` | One current row per fixture / selection; immune to duplicates and out-of-order delivery |
-| | `gold_live_fixture_history` | Append-only fixture history for audit and replay |
-| | `gold_bookmaker_live_metrics`, `gold_pipeline_quality_metrics` | 5-minute bookmaker KPIs and feed-health metrics (volume, validity, duplicates, lateness, latency) |
+| **Bronze** | `bronze.sports_events` | Immutable copy of every Kafka record (topic, partition, offset, key, headers, raw value), kept for replay and audit |
+| **Silver** | `silver.livegame_events`, `silver.liveodds_events` | Typed, contract-validated, deduplicated events. Valid rows only. |
+| | `silver.sports_events_quarantine` | Every invalid record with its reason codes: never silently dropped |
+| **Gold** | `gold.live_fixture_current`, `gold.live_odds_current` | One current row per fixture / selection; immune to duplicates and out-of-order delivery |
+| | `gold.live_fixture_history` | Append-only fixture history for audit and replay |
+| | `gold.bookmaker_live_metrics` | 5-minute trading KPIs by sport and competition |
+| | `gold.pipeline_quality_metrics`, `gold.kafka_partition_progress` | Feed health: volume, validity, duplicates, lateness, latency, consumed offsets |
+
+Column-level specs: [`schemas/bronze-silver-gold.md`](schemas/bronze-silver-gold.md).
+Design rationale: [`docs/design-decisions.md`](docs/design-decisions.md).
 
 ## Key engineering concerns
 
@@ -100,7 +108,7 @@ Every option, with examples, is documented in the **[producer CLI reference](pro
 |---|---|---|
 | `--invalid-rate` | missing `fixture_id`, wrong `schema_version`, truncated JSON, negative clock, unknown status, non-positive price | Quarantine with a reason |
 | `--duplicates` | exact re-send (same `event_id`) | Deduplicate |
-| `--late-rate` | event held back 15 minutes of event time (beyond the watermark) | Count as late; never regress current state |
+| `--late-rate` | event held back 15 minutes of event time (beyond the 10-minute lateness threshold) | Keep it, count it as late, never regress current state |
 | `--out-of-order` | event swapped with a nearby event | Keep current state at the highest sequence |
 
 Injected faults are recorded in the Kafka header `synthetic-fault` (never in the payload). Tests can then compare what was injected with what the pipeline detected.
@@ -144,6 +152,7 @@ Folders are added as each roadmap item is completed:
 .
 ├── producer/        # synthetic Kafka event producer (python -m producer)
 ├── schemas/         # JSON Schema event contracts + table specifications
+├── docs/            # design decisions
 ├── infra/           # local Kafka (Docker Compose)
 ├── tools/           # operational utilities (connectivity check)
 ├── notebooks/       # Databricks notebooks

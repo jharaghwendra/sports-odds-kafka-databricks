@@ -4,7 +4,7 @@ Faults are applied in this order:
 
 1. invalid       - break the record so it fails the contract (pipeline must quarantine it)
 2. duplicate     - send an exact copy, same event_id (pipeline must deduplicate it)
-3. late          - hold a record back and send it much later (beyond the watermark)
+3. late          - hold a record back and send it much later (beyond the 10-minute lateness threshold)
 4. reordered     - swap a record with a nearby one (pipeline must not let older
                    events overwrite newer current state)
 
@@ -125,7 +125,8 @@ def delay_late_records(
     """Hold some records back and send them ``late_shift`` positions later.
 
     Because event time moves 5 minutes per simulation step, holding a record back
-    by several steps makes its event time older than the watermark when it arrives.
+    by several steps makes its event time more than 10 minutes older than the
+    fixture's latest event time when it arrives.
     """
     result = []
     held_back = []  # list of [release_position, record]
