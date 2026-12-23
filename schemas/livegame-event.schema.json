@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Synthetic processed live-game event",
+  "type": "object",
+  "required": ["event_id", "event_type", "schema_version", "fixture_id", "provider_event_time", "producer_sequence", "sport", "competition", "home_team", "away_team", "status", "period", "clock_seconds", "score"],
+  "properties": {
+    "event_id": {"type": "string", "minLength": 1},
+    "event_type": {"const": "livegame"},
+    "schema_version": {"const": "1.0"},
+    "fixture_id": {"type": "string", "minLength": 1},
+    "provider_event_time": {"type": "string", "format": "date-time"},
+    "producer_sequence": {"type": "integer", "minimum": 1},
+    "sport": {"type": "string"},
+    "competition": {"type": "string"},
+    "home_team": {"type": "string"},
+    "away_team": {"type": "string"},
+    "status": {"enum": ["scheduled", "live", "suspended", "finished"]},
+    "period": {"type": "string"},
+    "clock_seconds": {"type": "integer", "minimum": 0},
+    "score": {
+      "type": "object",
+      "required": ["home", "away"],
+      "properties": {
+        "home": {"type": "integer", "minimum": 0},
+        "away": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}
+

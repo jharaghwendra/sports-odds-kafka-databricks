@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sports-odds-streaming"
+version = "0.1.0"
+description = "Synthetic sports live-betting events for a Kafka to Databricks lakehouse pipeline"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "confluent-kafka>=2.6.0,<3",
+    "python-dotenv>=1.0.0,<2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "jsonschema>=4.23",
+]
+
+[project.scripts]
+sports-producer = "producer.cli:main"
+
+[tool.setuptools]
+packages = ["producer"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+# E/F: errors, I: import order, B: likely bugs, UP: modern syntax.
+# Rules that push comprehensions/lambdas (C4, PERF) are intentionally not enabled:
+# the code favours explicit, readable loops.
+select = ["E", "F", "I", "B", "UP"]

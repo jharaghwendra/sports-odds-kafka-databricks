@@ -58,11 +58,57 @@ flowchart LR
 | Serving | Databricks SQL warehouse, AI/BI dashboards |
 | Language | Python 3.12, SQL |
 
+## Quick start: synthetic producer
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e ".[dev]"
+Copy-Item .env.example .env        # then fill in your Confluent Cloud bootstrap, API key and secret
+```
+
+```powershell
+# Print events as JSON lines (no Kafka needed)
+python -m producer --dry-run --seed 42 --fixtures 2
+
+# Publish four full matches to Confluent Cloud
+python -m producer --seed 42
+
+# Publish with data-quality faults to exercise the pipeline
+python -m producer --seed 42 --duplicates 0.05 --out-of-order 0.1 --invalid-rate 0.03 --late-rate 0.02
+
+# Local Kafka instead of Confluent Cloud (Docker)
+docker compose -f infra/docker-compose.kafka.yml up -d
+python -m producer --local --seed 42
+```
+
+Every option, with examples, is documented in the **[producer CLI reference](producer/README.md)**.
+
+### What the producer simulates
+
+- **Full football matches** in 5-minute steps: pre-match → kick-off → first half → half-time → second half → full-time. Goals are random.
+- **Live odds** for the home/draw/away market, with a 5% bookmaker margin. Prices react to the score and the time remaining. The market is suspended when a goal is scored and closed at full-time.
+- **Ordering guarantees:** the Kafka key is `fixture_id`, and `producer_sequence` increases by one for every event of a fixture.
+- **Reliable delivery:** `acks=all`, idempotent producer, murmur2 partitioning (compatible with the Java client), and a delivery confirmation checked for every message.
+- **Reproducible runs:** the same `--seed` and `--start-time` produce identical events, including event IDs.
+
+### Fault injection
+
+| Option | Fault | What the pipeline must do |
+|---|---|---|
+| `--invalid-rate` | missing `fixture_id`, wrong `schema_version`, truncated JSON, negative clock, unknown status, non-positive price | Quarantine with a reason |
+| `--duplicates` | exact re-send (same `event_id`) | Deduplicate |
+| `--late-rate` | event held back 15 minutes of event time (beyond the watermark) | Count as late; never regress current state |
+| `--out-of-order` | event swapped with a nearby event | Keep current state at the highest sequence |
+
+Injected faults are recorded in the Kafka header `synthetic-fault` (never in the payload). Tests can then compare what was injected with what the pipeline detected.
+
 ## Roadmap
 
 - [x] Architecture, data contracts and Bronze/Silver/Gold table design
 - [x] Kafka topics provisioned on Confluent Cloud
-- [ ] Synthetic producer: hardened and published (SASL_SSL, deterministic seeds, fault injection)
+- [x] Connectivity validated: Confluent Cloud → Databricks serverless
+- [x] Synthetic producer: realistic match simulation, reliable delivery, reproducible seeds, fault injection
 - [ ] Contract and unit tests + CI
 - [ ] Databricks Asset Bundle (dev / prod targets)
 - [ ] Bronze ingestion from Kafka
@@ -78,12 +124,15 @@ Folders are added as each roadmap item is completed:
 
 ```text
 .
-├── producer/        # synthetic Kafka event producer
+├── producer/        # synthetic Kafka event producer (python -m producer)
 ├── schemas/         # JSON Schema event contracts + table specifications
-├── src/             # Databricks pipeline source
-├── resources/       # Asset Bundle job / pipeline definitions
-├── tests/           # unit, contract and pipeline tests
-└── databricks.yml   # Asset Bundle configuration
+├── infra/           # local Kafka (Docker Compose)
+├── tools/           # operational utilities (connectivity check)
+├── notebooks/       # Databricks notebooks
+├── src/             # Databricks pipeline source            (planned)
+├── resources/       # Asset Bundle job / pipeline definitions (planned)
+├── tests/           # unit, contract and pipeline tests      (planned)
+└── databricks.yml   # Asset Bundle configuration             (planned)
 ```
 
 ## Disclaimer

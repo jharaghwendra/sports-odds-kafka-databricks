@@ -23,6 +23,27 @@ from dotenv import load_dotenv
 REQUIRED_ENV = ("KAFKA_BOOTSTRAP_SERVERS", "KAFKA_API_KEY", "KAFKA_API_SECRET")
 
 
+class DeliveryTracker:
+    """Collects one delivery result ('receipt') per message sent."""
+
+    def __init__(self) -> None:
+        self.results = []  # list of (succeeded, detail_text)
+
+    def on_delivery(self, error: KafkaError | None, message: Message) -> None:
+        if error is not None:
+            self.results.append((False, str(error)))
+        else:
+            detail = f"partition={message.partition()} offset={message.offset()}"
+            self.results.append((True, detail))
+
+    def failed_count(self) -> int:
+        failed = 0
+        for succeeded, _detail in self.results:
+            if not succeeded:
+                failed = failed + 1
+        return failed
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--topic", default=None, help="Defaults to KAFKA_CONNECTIVITY_TOPIC or connectivity.test")
@@ -31,10 +52,16 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def build_config() -> dict[str, str | bool | int]:
-    missing = [name for name in REQUIRED_ENV if not os.getenv(name)]
+def build_config() -> dict:
+    missing = []
+    for name in REQUIRED_ENV:
+        if not os.getenv(name):
+            missing.append(name)
     if missing:
-        raise SystemExit(f"Missing environment variables: {', '.join(missing)}. Copy .env.example to .env and fill it in.")
+        raise SystemExit(
+            "Missing environment variables: " + ", ".join(missing) + ". Copy .env.example to .env and fill it in."
+        )
+
     return {
         "bootstrap.servers": os.environ["KAFKA_BOOTSTRAP_SERVERS"],
         "security.protocol": "SASL_SSL",
@@ -51,7 +78,9 @@ def build_config() -> dict[str, str | bool | int]:
 def main() -> int:
     load_dotenv()
     args = parse_args()
-    topic = args.topic or os.getenv("KAFKA_CONNECTIVITY_TOPIC", "connectivity.test")
+    topic = args.topic
+    if topic is None:
+        topic = os.getenv("KAFKA_CONNECTIVITY_TOPIC", "connectivity.test")
     producer = Producer(build_config())
 
     # 1. Authentication + topic existence (fails fast on bad key/secret or wrong bootstrap).
@@ -61,20 +90,14 @@ def main() -> int:
         print(f"[FAIL] Could not fetch cluster metadata: {exc}", file=sys.stderr)
         return 1
     if topic not in metadata.topics:
-        print(f"[FAIL] Authenticated, but topic '{topic}' does not exist. Create it in Confluent Cloud.", file=sys.stderr)
+        print(f"[FAIL] Authenticated, but topic '{topic}' does not exist.", file=sys.stderr)
         return 1
     partitions = len(metadata.topics[topic].partitions)
     print(f"[OK] Authenticated; topic '{topic}' found with {partitions} partition(s).")
 
     # 2. Publish and confirm every delivery.
     check_id = str(uuid.uuid4())
-    results: list[tuple[bool, str]] = []
-
-    def on_delivery(err: KafkaError | None, msg: Message) -> None:
-        if err is not None:
-            results.append((False, str(err)))
-        else:
-            results.append((True, f"partition={msg.partition()} offset={msg.offset()}"))
+    tracker = DeliveryTracker()
 
     for seq in range(1, args.count + 1):
         value = {
@@ -83,12 +106,16 @@ def main() -> int:
             "sent_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "source": "local-connectivity-check",
         }
-        producer.produce(topic, key=f"connectivity-{seq}", value=json.dumps(value), on_delivery=on_delivery)
+        producer.produce(topic, key=f"connectivity-{seq}", value=json.dumps(value), on_delivery=tracker.on_delivery)
     remaining = producer.flush(args.timeout)
 
-    for ok, detail in results:
-        print(f"[{'OK' if ok else 'FAIL'}] {detail}")
-    failed = sum(1 for ok, _ in results if not ok) + remaining
+    for succeeded, detail in tracker.results:
+        if succeeded:
+            print(f"[OK] {detail}")
+        else:
+            print(f"[FAIL] {detail}")
+
+    failed = tracker.failed_count() + remaining
     if failed:
         print(f"[FAIL] {failed} of {args.count} message(s) not delivered.", file=sys.stderr)
         return 1
