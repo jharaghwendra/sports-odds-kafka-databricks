@@ -135,7 +135,8 @@ python -m producer --dry-run --seed 42 --invalid-rate 0.05
 ### `--late-rate`: late arrivals
 
 Holds some records back and sends them 3 steps later, i.e. 15 minutes of event time, which is beyond the
-pipeline's 10-minute watermark. The pipeline must count them as late and never regress current state.
+pipeline's 10-minute lateness threshold. The pipeline must keep them, count them as late, and never regress
+current state (see DD-06 and DD-12 in [`../docs/design-decisions.md`](../docs/design-decisions.md)).
 
 ```powershell
 python -m producer --dry-run --seed 42 --late-rate 0.05
