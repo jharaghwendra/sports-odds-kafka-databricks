@@ -103,13 +103,29 @@ Every option, with examples, is documented in the **[producer CLI reference](pro
 
 Injected faults are recorded in the Kafka header `synthetic-fault` (never in the payload). Tests can then compare what was injected with what the pipeline detected.
 
+## Testing
+
+```powershell
+python -m pytest            # full suite, no Kafka or network needed
+python -m ruff check .      # lint
+```
+
+| Suite | Covers |
+|---|---|
+| `tests/contract/` | Every generated event validates against `schemas/*.json`; every injected invalid record is rejected |
+| `tests/unit/test_simulator.py` | Match flow, Kafka key, per-fixture sequence and event-time ordering, bookmaker margin, suspension on goals, reproducibility |
+| `tests/unit/test_faults.py` | Each fault type with controlled randomness: invalid, duplicate, late, reordered |
+| `tests/unit/test_kafka_publisher.py` | Confluent vs local settings, reliability settings, delivery receipts |
+| `tests/unit/test_cli.py` | Option validation, dry-run output, exit codes, using a fake publisher |
+
 ## Roadmap
 
 - [x] Architecture, data contracts and Bronze/Silver/Gold table design
 - [x] Kafka topics provisioned on Confluent Cloud
 - [x] Connectivity validated: Confluent Cloud → Databricks serverless
 - [x] Synthetic producer: realistic match simulation, reliable delivery, reproducible seeds, fault injection
-- [ ] Contract and unit tests + CI
+- [x] Contract and unit tests (pytest)
+- [ ] CI with GitHub Actions
 - [ ] Databricks Asset Bundle (dev / prod targets)
 - [ ] Bronze ingestion from Kafka
 - [ ] Silver validation, deduplication and quarantine
@@ -131,7 +147,7 @@ Folders are added as each roadmap item is completed:
 ├── notebooks/       # Databricks notebooks
 ├── src/             # Databricks pipeline source            (planned)
 ├── resources/       # Asset Bundle job / pipeline definitions (planned)
-├── tests/           # unit, contract and pipeline tests      (planned)
+├── tests/           # unit and contract tests (pytest)
 └── databricks.yml   # Asset Bundle configuration             (planned)
 ```
 

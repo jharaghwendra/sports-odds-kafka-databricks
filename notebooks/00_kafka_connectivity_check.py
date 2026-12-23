@@ -10,7 +10,7 @@
 # MAGIC
 # MAGIC | Result | Meaning |
 # MAGIC |---|---|
-# MAGIC | Cell 2 fails (timeout / unreachable) | Serverless egress to Confluent is blocked → use the file-drop fallback (plan §6) |
+# MAGIC | Cell 2 fails (timeout / unreachable) | Serverless egress to Confluent is blocked → use a file-based ingestion fallback |
 # MAGIC | Cell 2 passes, cell 3 fails with auth error | Wrong key/secret in the secret scope |
 # MAGIC | Cell 3 shows your messages | ✅ Go: Kafka source works on serverless |
 
