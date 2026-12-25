@@ -31,6 +31,9 @@ bronze + silver + quarantine ──► gold.pipeline_quality_metrics, gold.kafka
 Immutable copy of every Kafka record from both topics (DD-02). Append-only.
 Unique key: `(kafka_topic, kafka_partition, kafka_offset)`. Cluster by: `ingest_date`, `kafka_topic`.
 Requires the Kafka source option `includeHeaders = true`.
+Full refresh is disabled (`pipelines.reset.allowed = false`). Warn-only expectations, which count failures and
+never drop rows: `valid_json`, `has_event_key`, `has_event_id`, `known_event_type`.
+Implementation: [`../src/pipelines/bronze.py`](../src/pipelines/bronze.py).
 
 | Column | Type | Definition |
 |---|---|---|
