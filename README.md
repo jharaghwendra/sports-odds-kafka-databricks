@@ -128,6 +128,54 @@ python -m ruff check .      # lint
 | `tests/unit/test_kafka_publisher.py` | Confluent vs local settings, reliability settings, delivery receipts |
 | `tests/unit/test_cli.py` | Option validation, dry-run output, exit codes, using a fake publisher |
 
+## Deploy to Databricks
+
+The pipeline and its schemas are deployed with a **Databricks Asset Bundle** ([`databricks.yml`](databricks.yml),
+[`resources/`](resources/)). The pipeline is serverless and triggered: each update reads what is new in Kafka,
+then stops.
+
+**One-time setup**
+
+1. Install the [Databricks CLI](https://docs.databricks.com/dev-tools/cli/install.html) and log in:
+   `databricks auth login --host <workspace-url> --profile <profile>`.
+2. Create the catalog `sports_odds_dev` in Catalog Explorer, using **Default Storage**. The catalog is a
+   prerequisite and is not managed by the bundle: on Databricks Free Edition, catalogs on Default Storage can
+   only be created in the UI.
+3. Store the Kafka connection in a secret scope (the CLI prompts for each value, so nothing lands in shell
+   history):
+
+   ```powershell
+   databricks secrets create-scope sports-kafka --profile <profile>
+   databricks secrets put-secret sports-kafka bootstrap  --profile <profile>
+   databricks secrets put-secret sports-kafka api_key    --profile <profile>
+   databricks secrets put-secret sports-kafka api_secret --profile <profile>
+   ```
+
+**Deploy and run**
+
+```powershell
+databricks bundle validate -t dev --profile <profile>
+databricks bundle deploy   -t dev --profile <profile>   # creates bronze/silver/gold/ops schemas + the pipeline
+databricks bundle run sports_odds_pipeline -t dev --profile <profile>
+```
+
+| Target | Catalog | Pipeline | Notes |
+|---|---|---|---|
+| `dev` (default) | `sports_odds_dev` | `sports_odds_pipeline_dev` | Development pipeline settings |
+| `prod` | `sports_odds_prod` | `sports_odds_pipeline_prod` | Production mode |
+
+Both targets use the same schema and table names, so `sports_odds_dev.bronze.sports_events` and
+`sports_odds_prod.bronze.sports_events` have the same structure. The pipeline publishes its event log to
+`ops.pipeline_event_log`, which holds run history, data-quality results and Kafka progress.
+
+**Bronze** (`bronze.sports_events`, [`src/pipelines/bronze.py`](src/pipelines/bronze.py)) reads both topics
+into one append-only table:
+- It keeps the Kafka position, key, headers and raw value of every record, including malformed ones.
+- It marks each record `parsed` or `invalid_json`, and extracts a few fields best-effort.
+- Warn-only expectations (`valid_json`, `has_event_key`, `has_event_id`, `known_event_type`) count problems
+  without dropping rows. Contract rules and quarantine are Silver's job.
+- Full refresh is disabled, so Bronze can't be truncated (Kafka keeps data for 7 days only).
+
 ## Roadmap
 
 - [x] Architecture, data contracts and Bronze/Silver/Gold table design
@@ -136,8 +184,8 @@ python -m ruff check .      # lint
 - [x] Synthetic producer: realistic match simulation, reliable delivery, reproducible seeds, fault injection
 - [x] Contract and unit tests (pytest)
 - [x] CI with GitHub Actions (lint, format, tests on Python 3.10 and 3.12)
-- [ ] Databricks Asset Bundle (dev / prod targets)
-- [ ] Bronze ingestion from Kafka
+- [x] Databricks Asset Bundle (dev / prod targets)
+- [x] Bronze ingestion from Kafka (verified end to end: every record and every injected fault reconciled)
 - [ ] Silver validation, deduplication and quarantine
 - [ ] Gold current state, history and metrics
 - [ ] Orchestrated job with data-quality checks
@@ -156,10 +204,10 @@ Folders are added as each roadmap item is completed:
 ├── infra/           # local Kafka (Docker Compose)
 ├── tools/           # operational utilities (connectivity check)
 ├── notebooks/       # Databricks notebooks
-├── src/             # Databricks pipeline source            (planned)
-├── resources/       # Asset Bundle job / pipeline definitions (planned)
+├── src/pipelines/   # Lakeflow pipeline source (bronze.py)
+├── resources/       # Asset Bundle resources: schemas and pipeline
 ├── tests/           # unit and contract tests (pytest)
-└── databricks.yml   # Asset Bundle configuration             (planned)
+└── databricks.yml   # Asset Bundle configuration (dev / prod targets)
 ```
 
 ## Disclaimer

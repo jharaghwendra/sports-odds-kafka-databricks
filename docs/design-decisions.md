@@ -27,9 +27,13 @@ from these decisions is in [`../schemas/bronze-silver-gold.md`](../schemas/bronz
 
 **Context.** Environments must be isolated, and the Free Edition workspace offers a single workspace.
 
-**Decision.** One catalog per environment, `sports_odds_dev` and `sports_odds_prod`, each with three schemas:
-`bronze`, `silver`, `gold`. Table names do not repeat the layer (`sports_odds_dev.silver.livegame_events`, not
-`silver.silver_livegame_events`).
+**Decision.** One catalog per environment, `sports_odds_dev` and `sports_odds_prod`, each with three layer schemas
+(`bronze`, `silver`, `gold`) plus `ops` for operational tables such as the pipeline event log. Table names do not
+repeat the layer (`sports_odds_dev.silver.livegame_events`, not `silver.silver_livegame_events`). The Asset Bundle
+manages the schemas and the pipeline. The catalog is a prerequisite, created once per environment, because on
+Free Edition catalogs on Default Storage can only be created in the UI. Both targets use identical schema names;
+the dev target uses development pipeline settings without `mode: development`, which would prefix the schema
+names.
 
 **Consequences.** Environment isolation comes from catalogs and grants. In a multi-workspace setup the same
 layout maps one-to-one onto separate workspaces. BI users get `USE` + `SELECT` on `gold` only.

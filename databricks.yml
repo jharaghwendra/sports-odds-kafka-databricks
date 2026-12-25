@@ -1,0 +1,68 @@
+# Databricks Asset Bundle: deploys the Unity Catalog objects and the Lakeflow pipeline.
+#
+#   databricks bundle validate -t dev --profile <your-profile>
+#   databricks bundle deploy   -t dev --profile <your-profile>
+#   databricks bundle run sports_odds_pipeline -t dev --profile <your-profile>
+#
+# The workspace host is intentionally not set here: it comes from the CLI profile (or DATABRICKS_HOST in CI),
+# so no workspace-specific details are committed to the public repository.
+
+bundle:
+  name: sports_odds_streaming
+
+include:
+  - resources/*.yml
+
+# Upload only what the pipeline needs. Git-ignored files (e.g. .env) are never uploaded.
+sync:
+  exclude:
+    - .github/**
+    - docs/**
+    - infra/**
+    - notebooks/**
+    - producer/**
+    - schemas/**
+    - tests/**
+    - tools/**
+
+# Where the bundle's files and state are uploaded in the workspace: a project folder of its own,
+# owned by the deploying user, one subfolder per target (dev / prod).
+workspace:
+  root_path: /Workspace/Users/${workspace.current_user.userName}/projects/${bundle.name}/${bundle.target}
+
+variables:
+  catalog:
+    description: Unity Catalog catalog for this environment (DD-01). Must exist before deploy (created once in the UI).
+  secret_scope:
+    description: Databricks secret scope holding the Kafka bootstrap, api_key and api_secret.
+    default: sports-kafka
+  kafka_topics:
+    description: Comma-separated Kafka topics read into Bronze.
+    default: sports.livegame.v1,sports.liveodds.v1
+  starting_offsets:
+    description: Where a brand-new Bronze stream starts reading. After the first run, the checkpoint decides.
+    default: earliest
+  max_offsets_per_trigger:
+    description: Upper bound on Kafka records read per micro-batch.
+    default: "10000"
+
+targets:
+  # Each environment has its own catalog, so object names stay identical across environments
+  # (sports_odds_dev.bronze.sports_events, sports_odds_prod.bronze.sports_events).
+  # That is why dev uses presets instead of 'mode: development', which would rename the schemas
+  # to dev_<user>_bronze and break the shared table spec.
+  dev:
+    default: true
+    presets:
+      pipelines_development: true
+      trigger_pause_status: PAUSED
+    variables:
+      catalog: sports_odds_dev
+
+  prod:
+    mode: production
+    # Production mode asks for the deployment folder to be set on the target itself (same folder as above).
+    workspace:
+      root_path: /Workspace/Users/${workspace.current_user.userName}/projects/${bundle.name}/${bundle.target}
+    variables:
+      catalog: sports_odds_prod

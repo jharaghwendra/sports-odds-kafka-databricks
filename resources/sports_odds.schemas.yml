@@ -1,0 +1,27 @@
+# One schema per medallion layer, plus `ops` for operational tables such as the pipeline event log (DD-01).
+#
+# The catalog itself (${var.catalog}) is a prerequisite and is NOT managed by this bundle: on Databricks Free
+# Edition, catalogs on Default Storage can only be created in the UI. See the "Deploy to Databricks" section
+# of the README.
+
+resources:
+  schemas:
+    bronze:
+      catalog_name: ${var.catalog}
+      name: bronze
+      comment: Immutable copy of every Kafka record (DD-02).
+
+    silver:
+      catalog_name: ${var.catalog}
+      name: silver
+      comment: Contract-validated, deduplicated events and the quarantine table (DD-04).
+
+    gold:
+      catalog_name: ${var.catalog}
+      name: gold
+      comment: Current state, history and metrics for dashboards.
+
+    ops:
+      catalog_name: ${var.catalog}
+      name: ops
+      comment: Operational tables, e.g. the pipeline event log (DD-13).
