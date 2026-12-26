@@ -31,7 +31,7 @@ services:
       timeout: 10s
       retries: 20
 
-  # One-off job: create the project topics with the same settings as Confluent Cloud.
+  # One-off job: create the project topics with the same settings as the cloud cluster (Aiven: 2 partitions).
   kafka-init:
     image: apache/kafka:3.9.0
     depends_on:
@@ -42,7 +42,7 @@ services:
       - |
         for topic in sports.livegame.v1 sports.liveodds.v1 connectivity.test; do
           /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists \
-            --topic "$$topic" --partitions 6 --replication-factor 1 \
+            --topic "$$topic" --partitions 2 --replication-factor 1 \
             --config retention.ms=604800000 --config cleanup.policy=delete
         done
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list

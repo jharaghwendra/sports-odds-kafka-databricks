@@ -1,0 +1,34 @@
+# Silver transform pipeline: Bronze -> Silver (DD-16).
+# Reads bronze.sports_events, which the Bronze ingest pipeline owns, as a stream. Gold gets its own pipeline,
+# so each layer has its own small code folder, run status and event log. The medallion Job
+# (resources/sports_odds.job.yml) runs the layers in order.
+# Serverless and triggered: each update processes what is new in Bronze, then stops.
+
+resources:
+  pipelines:
+    sports_odds_silver:
+      name: sports_odds_silver_transform_${bundle.target}
+      catalog: ${var.catalog}
+      schema: ${resources.schemas.silver.name}
+      serverless: true
+      continuous: false
+      channel: CURRENT
+      root_path: ../src/pipelines/silver
+      libraries:
+        - glob:
+            include: ../src/pipelines/silver/**
+
+      # Read in the pipeline code with spark.conf.get("sports....").
+      configuration:
+        sports.kafka.livegame_topic: ${var.livegame_topic}
+        sports.kafka.liveodds_topic: ${var.liveodds_topic}
+        sports.schema.bronze: ${resources.schemas.bronze.name}
+        sports.schema.silver: ${resources.schemas.silver.name}
+        # Workspace folder of the uploaded src/, so pipeline files can import the shared src/lakehouse package.
+        sports.bundle.src_path: ${workspace.file_path}/src
+
+      # This pipeline's own event log (Silver data-quality results).
+      event_log:
+        catalog: ${var.catalog}
+        schema: ${resources.schemas.ops.name}
+        name: silver_event_log

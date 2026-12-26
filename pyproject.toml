@@ -19,6 +19,8 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.8",
     "jsonschema>=4.23",
+    # Only the type classes (StructType etc.) are used in tests; no Spark session or Java is needed.
+    "pyspark>=3.5,<5",
 ]
 
 [project.scripts]
@@ -30,10 +32,14 @@ packages = ["producer"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+# src/ holds the lakehouse package used by the Databricks pipeline (not installed as a package).
+pythonpath = ["src"]
 
 [tool.ruff]
 line-length = 120
 target-version = "py310"
+# Folders with first-party code (src/ holds the lakehouse package), for import sorting.
+src = [".", "src"]
 
 [tool.ruff.lint]
 # E/F: errors, I: import order, B: likely bugs, UP: modern syntax.

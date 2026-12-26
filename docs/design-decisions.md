@@ -20,6 +20,8 @@ from these decisions is in [`../schemas/bronze-silver-gold.md`](../schemas/bronz
 | [DD-13](#dd-13-consumer-lag-monitoring) | Consumer lag from pipeline/query progress metrics, not consumer groups | Accepted |
 | [DD-14](#dd-14-physical-layout) | Liquid clustering instead of partitioning | Accepted |
 | [DD-15](#dd-15-producer_sequence-semantics) | `producer_sequence` is per fixture, shared across both topics | Accepted |
+| [DD-16](#dd-16-pipeline-boundaries) | One pipeline per medallion layer, run in order by one Job | Accepted |
+| [DD-17](#dd-17-kafka-provider-aiven) | Aiven Kafka (SASL/SCRAM + CA); one Bronze append flow per cluster; `kafka_cluster` lineage | Accepted |
 
 ---
 
@@ -106,7 +108,9 @@ event time is older than the watermark. That would lose late events, which contr
 silently drop").
 
 **Decision.** Silver deduplicates on `event_id` with `dropDuplicatesWithinWatermark`, using a **10-minute
-watermark on `kafka_timestamp`** (broker append time). The first arrival (lowest offset) is kept.
+watermark on `kafka_timestamp`** (the Kafka record timestamp; with the topic default `CreateTime` this is the
+producer's send time). One copy is kept: the first one Spark processes. The copies have identical payloads, so
+only the lineage offset can differ when both arrive in the same micro-batch.
 
 **Consequences.**
 - Late events (old event time, recent arrival) are kept and handled by sequencing (DD-07).
@@ -114,7 +118,15 @@ watermark on `kafka_timestamp`** (broker append time). The first arrival (lowest
   immediately, so this covers them.
 - A duplicate arriving more than 10 minutes later would pass Silver. Current-state tables are still correct,
   because the same sequence never overwrites. History would contain it once more: an accepted, documented limit.
+- The copy kept is the first arrival, not necessarily the producer's original. When the original is itself late
+  or reordered, its copy reaches Kafka first and is the one kept. Verified in Phase 4: of 7 duplicated
+  `event_id`s, 4 kept the original and 3 kept the copy (their originals were 1 late and 2 reordered records).
+  Either way the payload is identical and Silver holds exactly one row per `event_id`.
 - Replays from Bronze keep the original `kafka_timestamp`, so deduplication behaves the same on reprocessing.
+- Like every stateful streaming operator, deduplication drops a record whose `kafka_timestamp` is already
+  behind the watermark, that is more than 10 minutes older than the newest Kafka time seen. Our producer sends in
+  real time, so Kafka time only moves forward. A skewed source (one partition far behind the others) could lose
+  valid records here. The reconciliation `bronze = silver + duplicates + quarantine` (DD-04) detects that case.
 
 ## DD-07: Current-state ordering
 
@@ -180,7 +192,7 @@ times are in the past, so event-time-to-wall-clock latency is meaningless here.
 | `duplicate_events` | Valid record not written to Silver because deduplication removed it (its `event_id` already appeared at a lower offset). Re-sent *invalid* records are counted as quarantined, not as duplicates. |
 | `out_of_order_events` | Record whose `producer_sequence` is lower than the highest sequence seen earlier for the same fixture and topic |
 | `late_events` | Record whose `provider_event_time` is more than 10 minutes older than the latest event time seen earlier for the same fixture and topic. These are a subset of out-of-order events. |
-| `processing_latency_ms` | `ingested_at - kafka_timestamp`: broker append to Databricks ingestion |
+| `processing_latency_ms` | `ingested_at - kafka_timestamp`: Kafka record time (producer send time under `CreateTime`) to Databricks ingestion |
 
 **Consequences.** All metrics are reproducible from Bronze, and independent of when the producer ran. In triggered
 mode, processing latency is dominated by the trigger interval, which is the honest freshness figure.
@@ -220,3 +232,84 @@ Within one topic the sequence still strictly increases, with gaps where the othe
 
 **Consequences.** Ordering checks (DD-07, DD-12) compare sequences only within the same fixture and topic. A gap
 inside one topic is expected and is not a data-quality issue.
+
+## DD-16: Pipeline boundaries
+
+**Context.** With Bronze and Silver in one pipeline, an unreachable Kafka cluster failed every update, so Silver
+could only run through a manual table selection. A pipeline boundary isolates execution, but not data
+dependency: Gold always needs Silver.
+
+**Decision.** One pipeline per medallion layer, run in order by one Job:
+- **Bronze ingest** (`sports_odds_bronze_ingest_<target>`): Kafka → `bronze.sports_events`;
+- **Silver transform** (`sports_odds_silver_transform_<target>`): Bronze → Silver, reading Bronze as a stream;
+- **Gold transform** (`sports_odds_gold_transform_<target>`, Gold phase): Silver → Gold;
+- **Medallion Job** (`sports_odds_medallion_<target>`): `bronze_ingest → silver_transform → gold_transform →
+  dq_checks`, as pipeline tasks with `depends_on`.
+
+The names follow the medallion layers, listed first so pipelines sort in layer order, plus their role. Each layer
+has its own code folder (`src/pipelines/<layer>/`), so every pipeline's code stays small and focused.
+
+The Job orders pipelines, not tables: inside a pipeline, Lakeflow builds the table graph itself. This is the
+pipeline-level version of a script-per-table Job, with far less configuration.
+
+Job settings:
+- `max_concurrent_runs: 1`, so two runs never write the same tables at once;
+- retries and timeouts on every task (Bronze ingest: 1 retry; Silver: 2). The Job owns the retry loop: the
+  Bronze pipeline's own automatic update retry is turned off (`pipelines.numUpdateRetryAttempts: 0`). With the
+  default, one failing Job attempt ran six updates (about 14 minutes) while Kafka was unreachable;
+- failure e-mails to the deploying user (no address committed);
+- an hourly schedule, kept paused until it is needed;
+- `silver_transform` has `run_if: ALL_DONE`, so Silver still processes what Bronze holds when Bronze ingest
+  fails, e.g. while Kafka is unreachable. Gold keeps the default `ALL_SUCCESS`, so it never runs after a failed
+  Silver update.
+
+**Consequences.**
+- Raw data keeps landing while later layers are broken, so nothing is lost to Kafka retention. Silver keeps
+  processing what Bronze holds while Kafka is down.
+- Each layer has its own run status and history, can be rerun alone, and can get its own schedule later.
+- One extra serverless start per layer per run: acceptable at this data volume.
+- If Silver fails, Gold keeps its last good data; the pipeline split isolates execution, not data dependency.
+- Each pipeline has its own event log in `ops` (`pipeline_event_log`, `silver_event_log`, later
+  `gold_event_log`). Unity Catalog lineage links them.
+- Deleting a pipeline drops the tables it owns. The ingest pipeline therefore keeps its Phase 3 resource key
+  (renaming the key would re-create it) and has `lifecycle.prevent_destroy`.
+
+## DD-17: Kafka provider: Aiven
+
+**Context.** The Confluent Cloud trial ended, and its API key stopped working (`SaslAuthenticationException`).
+Bronze already held 511 Confluent records, its only copy. Moving to a new cluster raised two problems:
+- The Bronze stream's checkpoint stores Confluent offsets. The new topics have the same names but start at offset
+  0, so the stream would stop with a data-loss error, and a full refresh would truncate Bronze.
+- `(topic, partition, offset)` is no longer unique: the same position exists on both clusters.
+
+**Decision.**
+- **Provider:** Aiven for Apache Kafka (free plan), authentication **SASL_SSL with SCRAM-SHA-256**. Aiven signs
+  its brokers with its own CA, so clients trust its `ca.pem`:
+  - Databricks: secret `ca_pem`, passed as text (`kafka.ssl.truststore.type = PEM`, no file on serverless);
+  - producer: `KAFKA_SSL_CA_LOCATION` points to the file.
+
+  The mechanism is a setting (`kafka_sasl_mechanism`, `KAFKA_SASL_MECHANISM`), not code. SASL was chosen over
+  client certificates: fewer secrets to store and rotate, and no private-key file on the laptop.
+- **Topics:** the same names, `sports.livegame.v1` and `sports.liveodds.v1`, with 2 partitions (the free-plan
+  limit), replication 2, 7 days retention and `delete` cleanup. Ordering is per fixture key, so the partition
+  count does not affect correctness.
+- **Bronze:** declared with `create_streaming_table` and filled by one append flow per cluster. The flow
+  `kafka_aiven` has its own new checkpoint; the original flow's checkpoint (Confluent) is no longer used, and its
+  records stay in the table.
+- **Lineage:** new last column `kafka_cluster` in Bronze and quarantine, and `source_cluster` in the Silver event
+  tables. Its value comes from the bundle variable `kafka_cluster` (`aiven`). NULL marks the Confluent records of
+  Phase 3.
+
+**Consequences.**
+- No Bronze row was lost or read twice: Bronze holds 511 Confluent + 511 Aiven records.
+- Verified per cluster:
+  - Confluent: 511 = 497 valid + 7 quarantined + 7 duplicates;
+  - Aiven: 511 = 499 + 6 + 6;
+  - no `event_id` appears twice in Silver across both clusters, and every injected fault maps to its reason.
+- Silver reconciliation and lineage joins must include the cluster (`<=>` when NULL is possible).
+- Changing provider again only needs a new flow name, new secrets and a new `kafka_cluster` value.
+- The simulator restarts fixture IDs (`fixture-0001`, …) and `producer_sequence` on every run. Silver is not
+  affected, because new seeds give new `event_id`s. Gold current state (DD-07) must still decide how to keep
+  fixtures from different runs apart.
+- `synthetic_fault` can list several faults (`late,reordered`), so checks test membership, not equality.
+- The IP allowlist stays open: serverless has no fixed outbound IPs, and SASL plus TLS protect the connection.

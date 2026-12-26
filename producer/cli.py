@@ -2,7 +2,7 @@
 
 Examples:
     python -m producer --dry-run --seed 42                 # print events, no Kafka needed
-    python -m producer --seed 42                           # publish to Confluent Cloud (.env)
+    python -m producer --seed 42                           # publish to the Kafka cluster in .env (Aiven)
     python -m producer --local                             # publish to local Kafka (localhost:9092)
     python -m producer --duplicates 0.05 --out-of-order 0.1 --invalid-rate 0.03 --late-rate 0.02
 """
@@ -63,7 +63,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=os.getenv("KAFKA_LIVEODDS_TOPIC", DEFAULT_LIVEODDS_TOPIC),
         help=f"topic for live-odds events (default: KAFKA_LIVEODDS_TOPIC or {DEFAULT_LIVEODDS_TOPIC})",
     )
-    parser.add_argument("--local", action="store_true", help="use a local Kafka broker instead of Confluent Cloud")
+    parser.add_argument("--local", action="store_true", help="use a local Kafka broker instead of the cloud cluster")
     parser.add_argument("--dry-run", action="store_true", help="print events as JSON lines instead of sending them")
     parser.add_argument("--timeout", type=float, default=30.0, help="seconds to wait for Kafka (default 30)")
     return parser.parse_args(argv)
@@ -149,7 +149,7 @@ def publish(records: list[OutgoingRecord], args: argparse.Namespace) -> int:
     if args.local:
         target = "local Kafka"
     else:
-        target = "Confluent Cloud"
+        target = "the Kafka cluster"
     print(f"[OK] Connected to {target}; topics found. Publishing {len(records)} records...", file=sys.stderr)
 
     for record in records:
