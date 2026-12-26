@@ -9,8 +9,8 @@ Table-level specification for the lakehouse. The reasoning behind each choice is
   (DD-01). Names below omit the catalog.
 - All timestamps are UTC: ISO-8601 text in JSON, `TIMESTAMP` in Delta.
 - IDs are `STRING`, to keep provider IDs without assumptions about their format.
-- Lineage columns (`source_topic`, `source_partition`, `source_offset`) trace every Silver and Gold row back to
-  one Kafka record.
+- Lineage columns (`source_cluster`, `source_topic`, `source_partition`, `source_offset`) trace every Silver and
+  Gold row back to one Kafka record. Topic, partition and offset are unique only within one Kafka cluster (DD-17).
 
 ```text
 Kafka topics ──► bronze.sports_events ──┬──► silver.livegame_events ──┬──► gold.live_fixture_current
@@ -29,21 +29,24 @@ bronze + silver + quarantine ──► gold.pipeline_quality_metrics, gold.kafka
 ### `bronze.sports_events`
 
 Immutable copy of every Kafka record from both topics (DD-02). Append-only.
-Unique key: `(kafka_topic, kafka_partition, kafka_offset)`. Cluster by: `ingest_date`, `kafka_topic`.
+Unique key: `(kafka_cluster, kafka_topic, kafka_partition, kafka_offset)`, where a NULL `kafka_cluster` counts
+as one value (the Confluent records of Phase 3). Cluster by: `ingest_date`, `kafka_topic`.
 Requires the Kafka source option `includeHeaders = true`.
 Full refresh is disabled (`pipelines.reset.allowed = false`). Warn-only expectations, which count failures and
 never drop rows: `valid_json`, `has_event_key`, `has_event_id`, `known_event_type`.
-Implementation: [`../src/pipelines/bronze.py`](../src/pipelines/bronze.py).
+Implementation: [`../src/pipelines/bronze/bronze.py`](../src/pipelines/bronze/bronze.py), in the Bronze ingest
+pipeline (DD-16). The table is declared with `create_streaming_table`; one append flow per Kafka cluster
+writes into it, each with its own checkpoint (`kafka_aiven` since DD-17).
 
 | Column | Type | Definition |
 |---|---|---|
 | `kafka_topic` | STRING | Source topic. |
 | `kafka_partition` | INT | Source partition. |
 | `kafka_offset` | BIGINT | Source offset; unique within topic and partition. |
-| `kafka_timestamp` | TIMESTAMP | Broker append time of the record. |
+| `kafka_timestamp` | TIMESTAMP | Kafka record timestamp: the producer's send time under the topic default `message.timestamp.type = CreateTime` (broker append time if the topic uses `LogAppendTime`). |
 | `event_key` | STRING | Kafka message key (the `fixture_id`). |
 | `kafka_headers` | MAP<STRING, STRING> | All Kafka headers, values decoded as UTF-8. |
-| `synthetic_fault` | STRING | Value of the `synthetic-fault` header, if present (test lineage only). |
+| `synthetic_fault` | STRING | Value of the `synthetic-fault` header, if present (test lineage only). Comma-separated when several faults hit one record, e.g. `late,reordered`: test membership with `array_contains(split(synthetic_fault, ','), '<fault>')`, not `=`. |
 | `payload_json` | STRING | Kafka value exactly as received, decoded as UTF-8. |
 | `parse_status` | STRING | `parsed` or `invalid_json` (DD-03). |
 | `event_type` | STRING | Best-effort extract; null if unparseable. |
@@ -54,6 +57,7 @@ Implementation: [`../src/pipelines/bronze.py`](../src/pipelines/bronze.py).
 | `producer_sequence` | BIGINT | Best-effort extract. |
 | `ingested_at` | TIMESTAMP | Databricks ingestion time. |
 | `ingest_date` | DATE | Date of `ingested_at`. |
+| `kafka_cluster` | STRING | Kafka cluster the record was read from (`aiven`). NULL for the records read from Confluent Cloud in Phase 3 (DD-17). Last column because it was added later. |
 
 ---
 
@@ -61,7 +65,18 @@ Implementation: [`../src/pipelines/bronze.py`](../src/pipelines/bronze.py).
 
 Every Bronze record is routed to exactly one of the three Silver tables (DD-04). The two event tables contain
 **only** rows that pass every rule, deduplicated on `event_id` (watermark: 10 minutes on `kafka_timestamp`,
-DD-06).
+DD-06). The first arrival of an `event_id` is kept, which may be the producer's copy rather than its original.
+
+Implementation: [`../src/pipelines/silver/silver.py`](../src/pipelines/silver/silver.py), in the
+Silver transform pipeline (DD-16). The payload contracts are
+`StructType`s in [`../src/lakehouse/event_schemas.py`](../src/lakehouse/event_schemas.py) and the rules are in
+[`../src/lakehouse/rules.py`](../src/lakehouse/rules.py), both unit-tested against the JSON Schemas.
+- The payload is parsed with `from_json` and the event's `StructType`, so a missing or mistyped value becomes null
+  and is reported by a rule, never a stream failure. Nested objects are flattened (`score.home` → `home_score`).
+- Content rules only run on parsed payloads, so broken JSON gets exactly one reason: `invalid_json`.
+- The quarantine table is one streaming table fed by two append flows, one per topic.
+- Fail-fast invariants (`expect_all_or_fail`) guard the output. Event tables: `event_id` and `fixture_id`
+  present, `producer_sequence ≥ 1`. Quarantine: at least one reason. These can only fail through a code bug.
 
 ### `silver.livegame_events`
 
@@ -87,9 +102,10 @@ Contract: [`livegame-event.schema.json`](livegame-event.schema.json). Cluster by
 | `source_topic` | STRING | Kafka topic. |
 | `source_partition` | INT | Kafka partition. |
 | `source_offset` | BIGINT | Kafka offset. |
-| `kafka_timestamp` | TIMESTAMP | Broker append time. |
+| `kafka_timestamp` | TIMESTAMP | Kafka record timestamp. |
 | `ingested_at` | TIMESTAMP | Bronze ingestion time. |
 | `processed_at` | TIMESTAMP | Silver processing time. |
+| `source_cluster` | STRING | Kafka cluster (`aiven`; NULL = Confluent Cloud, Phase 3) (DD-17). |
 
 Rules (any failure → quarantine): `event_type = 'livegame'` on the live-game topic; `schema_version = '1.0'`;
 `event_id`, `fixture_id` and all other contract-required fields present; `provider_event_time` is a timestamp;
@@ -117,9 +133,10 @@ Contract: [`liveodds-event.schema.json`](liveodds-event.schema.json). Cluster by
 | `source_topic` | STRING | Kafka topic. |
 | `source_partition` | INT | Kafka partition. |
 | `source_offset` | BIGINT | Kafka offset. |
-| `kafka_timestamp` | TIMESTAMP | Broker append time. |
+| `kafka_timestamp` | TIMESTAMP | Kafka record timestamp. |
 | `ingested_at` | TIMESTAMP | Bronze ingestion time. |
 | `processed_at` | TIMESTAMP | Silver processing time. |
+| `source_cluster` | STRING | Kafka cluster (`aiven`; NULL = Confluent Cloud, Phase 3) (DD-17). |
 
 Rules (any failure → quarantine): `event_type = 'liveodds'` on the live-odds topic; `schema_version = '1.0'`;
 `event_id`, `fixture_id`, `market_id`, `selection_id` and all other contract-required fields present;
@@ -134,7 +151,7 @@ Every record that fails JSON parsing or any rule, from both topics. Not deduplic
 | `kafka_topic` | STRING | Source topic. |
 | `kafka_partition` | INT | Source partition. |
 | `kafka_offset` | BIGINT | Source offset. |
-| `kafka_timestamp` | TIMESTAMP | Broker append time. |
+| `kafka_timestamp` | TIMESTAMP | Kafka record timestamp. |
 | `event_key` | STRING | Kafka message key. |
 | `event_type` | STRING | Extracted event type; null if unknown. |
 | `event_id` | STRING | Extracted event ID; null if missing. |
@@ -147,6 +164,7 @@ Every record that fails JSON parsing or any rule, from both topics. Not deduplic
 | `ingested_at` | TIMESTAMP | Bronze ingestion time. |
 | `quarantined_at` | TIMESTAMP | Silver processing time. |
 | `ingest_date` | DATE | Date of `ingested_at`. |
+| `kafka_cluster` | STRING | Kafka cluster (`aiven`; NULL = Confluent Cloud, Phase 3) (DD-17). |
 
 Reason codes: `invalid_json`, `unknown_event_type`, `unsupported_schema_version`, `missing_event_id`,
 `missing_fixture_id`, `missing_required_field`, `invalid_event_time`, `invalid_sequence`, `invalid_status`,
@@ -269,7 +287,7 @@ quarantine. Metric definitions: DD-12. Cluster by: `window_start`.
 | `out_of_order_events` | BIGINT | Records with a sequence lower than one already seen for the fixture. |
 | `processing_latency_ms_avg` | DOUBLE | Average `ingested_at - kafka_timestamp`, in ms. |
 | `processing_latency_ms_p95` | DOUBLE | 95th percentile of the same, in ms. |
-| `latest_kafka_timestamp` | TIMESTAMP | Newest broker timestamp in the window. |
+| `latest_kafka_timestamp` | TIMESTAMP | Newest Kafka record timestamp in the window. |
 | `calculated_at` | TIMESTAMP | View refresh time. |
 
 Reconciliation per topic and window: `input_events = valid_events + duplicate_events + quarantined_events`.
@@ -284,5 +302,5 @@ Latest consumed position per topic and partition, for feed-health dashboards (DD
 | `kafka_partition` | INT | Partition. |
 | `latest_offset` | BIGINT | Highest offset ingested. |
 | `records_ingested` | BIGINT | Total records ingested from this partition. |
-| `latest_kafka_timestamp` | TIMESTAMP | Broker timestamp of the newest record. |
+| `latest_kafka_timestamp` | TIMESTAMP | Kafka record timestamp of the newest record. |
 | `latest_ingested_at` | TIMESTAMP | When the newest record was ingested. |

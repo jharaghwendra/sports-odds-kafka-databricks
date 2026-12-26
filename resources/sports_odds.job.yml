@@ -1,0 +1,51 @@
+# Medallion Job: runs the layer pipelines in order (DD-16).
+#
+#   bronze_ingest  ->  silver_transform  (->  gold_transform  ->  dq_checks, added in their own phases)
+#
+# Inside each pipeline, Lakeflow orders the tables itself; this Job only orders the pipelines.
+#
+#   databricks bundle run sports_odds_medallion -t dev --profile <your-profile>
+
+resources:
+  jobs:
+    sports_odds_medallion:
+      name: sports_odds_medallion_${bundle.target}
+      # A new run waits for the previous one: two runs must never write the same tables at the same time.
+      max_concurrent_runs: 1
+      timeout_seconds: 3600
+
+      # Failure alerts go to the deploying user; no address is written in this public repository.
+      email_notifications:
+        on_failure:
+          - ${workspace.current_user.userName}
+
+      # Kept paused: runs are started by hand (or from the UI) until scheduling is switched on.
+      schedule:
+        quartz_cron_expression: "0 0 * * * ?"
+        timezone_id: "UTC"
+        pause_status: PAUSED
+
+      tasks:
+        - task_key: bronze_ingest
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.sports_odds_pipeline.id}
+            full_refresh: false
+          # One retry: attempt 0, then attempt 1. Then Silver starts (run_if ALL_DONE below).
+          max_retries: 1
+          min_retry_interval_millis: 60000
+          retry_on_timeout: true
+          timeout_seconds: 1800
+
+        - task_key: silver_transform
+          depends_on:
+            - task_key: bronze_ingest
+          # ALL_DONE: Silver also runs when Bronze ingest failed (e.g. Kafka unreachable), so whatever Bronze
+          # already holds still reaches Silver. Gold will use the default ALL_SUCCESS on Silver.
+          run_if: ALL_DONE
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.sports_odds_silver.id}
+            full_refresh: false
+          max_retries: 2
+          min_retry_interval_millis: 60000
+          retry_on_timeout: true
+          timeout_seconds: 1800

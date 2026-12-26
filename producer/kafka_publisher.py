@@ -8,8 +8,10 @@ from confluent_kafka import KafkaError, KafkaException, Message, Producer
 
 from producer.records import OutgoingRecord
 
-CONFLUENT_REQUIRED_SETTINGS = ("KAFKA_BOOTSTRAP_SERVERS", "KAFKA_API_KEY", "KAFKA_API_SECRET")
+CLOUD_REQUIRED_SETTINGS = ("KAFKA_BOOTSTRAP_SERVERS", "KAFKA_USERNAME", "KAFKA_PASSWORD")
 DEFAULT_LOCAL_BOOTSTRAP = "localhost:9092"
+# Aiven accepts SCRAM-SHA-256, SCRAM-SHA-512 and PLAIN; override with KAFKA_SASL_MECHANISM if needed.
+DEFAULT_SASL_MECHANISM = "SCRAM-SHA-256"
 FAULT_HEADER = "synthetic-fault"
 
 
@@ -18,7 +20,7 @@ class PublishError(Exception):
 
 
 def build_kafka_config(use_local_kafka: bool) -> dict:
-    """Return the confluent-kafka settings for Confluent Cloud (default) or a local broker."""
+    """Return the confluent-kafka settings for the cloud cluster (Aiven, default) or a local broker."""
     config = {
         "client.id": "sports-odds-producer",
         # Reliability: wait for all in-sync replicas, never create duplicates on retry.
@@ -38,9 +40,10 @@ def build_kafka_config(use_local_kafka: bool) -> dict:
         return config
 
     missing_settings = []
-    for name in CONFLUENT_REQUIRED_SETTINGS:
+    for name in CLOUD_REQUIRED_SETTINGS:
         if not os.getenv(name):
             missing_settings.append(name)
+
     if missing_settings:
         raise PublishError(
             "Missing settings: " + ", ".join(missing_settings) + ". Copy .env.example to .env and fill it in, "
@@ -49,9 +52,21 @@ def build_kafka_config(use_local_kafka: bool) -> dict:
 
     config["bootstrap.servers"] = os.environ["KAFKA_BOOTSTRAP_SERVERS"]
     config["security.protocol"] = "SASL_SSL"
-    config["sasl.mechanisms"] = "PLAIN"
-    config["sasl.username"] = os.environ["KAFKA_API_KEY"]
-    config["sasl.password"] = os.environ["KAFKA_API_SECRET"]
+    config["sasl.mechanisms"] = os.getenv("KAFKA_SASL_MECHANISM", DEFAULT_SASL_MECHANISM)
+    config["sasl.username"] = os.environ["KAFKA_USERNAME"]
+    config["sasl.password"] = os.environ["KAFKA_PASSWORD"]
+
+    # Aiven signs its brokers with its own CA: point the client to that certificate file (ca.pem).
+    # Without it, the system's trusted CAs are used (enough for clusters with a public CA).
+    ca_location = os.getenv("KAFKA_SSL_CA_LOCATION")
+
+    if ca_location:
+        config["ssl.ca.location"] = ca_location
+
+    # Example: with Aiven settings in .env, build_kafka_config(False) adds to the reliability settings above:
+    #   {"bootstrap.servers": "<host>:<port>", "security.protocol": "SASL_SSL",
+    #    "sasl.mechanisms": "SCRAM-SHA-256", "sasl.username": "avnadmin", "sasl.password": "<password>",
+    #    "ssl.ca.location": "<path>/ca.pem"}
     return config
 
 

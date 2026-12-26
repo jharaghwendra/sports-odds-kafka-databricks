@@ -1,7 +1,7 @@
 # Producer: command-line reference
 
 Simulates football matches and produces **live-game** and **live-odds** events that follow the contracts in
-[`../schemas/`](../schemas/). The producer can print them, send them to Confluent Cloud, or send them to a local Kafka broker.
+[`../schemas/`](../schemas/). The producer can print them, send them to the cloud Kafka cluster (Aiven), or send them to a local Kafka broker.
 
 ```powershell
 python -m producer [options]
@@ -9,14 +9,14 @@ python -m producer --help
 ```
 
 Prerequisites: virtual environment active, project installed with `python -m pip install -e ".[dev]"`, and
-`.env` filled in (only needed for Confluent Cloud; see [`../.env.example`](../.env.example)).
+`.env` filled in (only needed for the cloud cluster; see [`../.env.example`](../.env.example)).
 
 ## Run modes
 
 | Mode | Command | Needs |
 |---|---|---|
 | Dry run: print events, send nothing | `python -m producer --dry-run` | Nothing |
-| Confluent Cloud (default) | `python -m producer` | `.env` with bootstrap, API key and secret |
+| Cloud cluster, Aiven (default) | `python -m producer` | `.env` with bootstrap, username, password and CA file path |
 | Local Kafka | `python -m producer --local` | `docker compose -f infra/docker-compose.kafka.yml up -d` |
 
 ## Options at a glance
@@ -208,9 +208,11 @@ Read from `.env` (git-ignored). Command-line options take precedence.
 
 | Variable | Used for | Required |
 |---|---|---|
-| `KAFKA_BOOTSTRAP_SERVERS` | Confluent Cloud bootstrap server | Yes, for Confluent |
-| `KAFKA_API_KEY` | Confluent API key (SASL username) | Yes, for Confluent |
-| `KAFKA_API_SECRET` | Confluent API secret (SASL password) | Yes, for Confluent |
+| `KAFKA_BOOTSTRAP_SERVERS` | Cloud cluster bootstrap server (`<host>:<SASL port>`) | Yes, for the cloud cluster |
+| `KAFKA_USERNAME` | SASL username (Aiven: `avnadmin`) | Yes, for the cloud cluster |
+| `KAFKA_PASSWORD` | SASL password | Yes, for the cloud cluster |
+| `KAFKA_SASL_MECHANISM` | `SCRAM-SHA-256` (default), `SCRAM-SHA-512` or `PLAIN` | No |
+| `KAFKA_SSL_CA_LOCATION` | Path to the cluster's CA certificate (`ca.pem`); needed for Aiven, which uses its own CA | For Aiven |
 | `KAFKA_LIVEGAME_TOPIC` | Default for `--livegame-topic` | No |
 | `KAFKA_LIVEODDS_TOPIC` | Default for `--liveodds-topic` | No |
 | `KAFKA_LOCAL_BOOTSTRAP_SERVERS` | Broker address for `--local` (default `localhost:9092`) | No |
@@ -230,7 +232,7 @@ Every run prints a summary to stderr:
 ```text
 Records: 350 (livegame: 87 -> sports.livegame.v1, liveodds: 263 -> sports.liveodds.v1)
 Faults:  invalid=9 {'invalid_json': 5, 'wrong_schema_version': 3, 'missing_fixture_id': 1}, duplicates=14, late=6, reordered=35
-[OK] Connected to Confluent Cloud; topics found. Publishing 350 records...
+[OK] Connected to the Kafka cluster; topics found. Publishing 350 records...
 [OK] Delivered 350 of 350 records.
 ```
 
@@ -249,7 +251,7 @@ python -m producer --dry-run --seed 42 --fixtures 1
 # Fully reproducible test data set
 python -m producer --dry-run --seed 42 --start-time 2026-01-01T15:00:00Z | Out-File -Encoding utf8 events.jsonl
 
-# Clean load of four full matches into Confluent Cloud
+# Clean load of four full matches into the cloud cluster
 python -m producer --seed 42
 
 # Pipeline stress test: every fault type at once

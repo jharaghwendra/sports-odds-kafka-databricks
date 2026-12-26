@@ -1,0 +1,50 @@
+# Bronze ingest pipeline: Kafka -> Bronze (DD-16).
+# Kept separate from the Silver and Gold pipelines so that raw data keeps landing even when they are broken,
+# and so that an unreachable Kafka cluster never blocks Silver from processing what Bronze already holds.
+# Serverless and triggered: each update reads what is new in Kafka, then stops (cost-friendly on Free Edition).
+
+resources:
+  pipelines:
+    # The resource key 'sports_odds_pipeline' is kept from Phase 3 on purpose: renaming a key makes the bundle
+    # delete the old pipeline and create a new one, and deleting a pipeline drops the tables it owns (Bronze).
+    sports_odds_pipeline:
+      name: sports_odds_bronze_ingest_${bundle.target}
+      catalog: ${var.catalog}
+      schema: ${resources.schemas.bronze.name}
+      serverless: true
+      continuous: false
+      channel: CURRENT
+      root_path: ../src/pipelines/bronze
+      libraries:
+        - glob:
+            include: ../src/pipelines/bronze/**
+
+      # Bronze is the only durable copy of the Kafka data (Kafka keeps 7 days). It holds the Confluent records of
+      # Phase 3 (kafka_cluster null) and the Aiven records read by the 'kafka_aiven' flow (DD-17).
+      # So the bundle must never delete this pipeline: 'bundle destroy' and any change that needs a re-create
+      # are refused.
+      lifecycle:
+        prevent_destroy: true
+
+      # Read in the pipeline code with spark.conf.get("sports....").
+      configuration:
+        sports.kafka.secret_scope: ${var.secret_scope}
+        sports.kafka.cluster: ${var.kafka_cluster}
+        sports.kafka.sasl_mechanism: ${var.kafka_sasl_mechanism}
+        sports.kafka.topics: ${var.livegame_topic},${var.liveodds_topic}
+        sports.kafka.starting_offsets: ${var.starting_offsets}
+        sports.kafka.max_offsets_per_trigger: ${var.max_offsets_per_trigger}
+        sports.schema.bronze: ${resources.schemas.bronze.name}
+        # Kafka headers are turned into a map; if a producer ever repeats a header key, keep the last value
+        # instead of failing the stream.
+        spark.sql.mapKeyDedupPolicy: LAST_WIN
+        # After a failed update the pipeline starts a new one by itself (default: several times), on top of the
+        # medallion Job's own task retries. Turned off: the Job is the only retry loop (DD-16).
+        pipelines.numUpdateRetryAttempts: "0"
+
+      # Publish the pipeline's own event log as a table, for lag and data-quality monitoring (DD-13).
+      # The name is kept from Phase 3, so the existing run history stays in the same table.
+      event_log:
+        catalog: ${var.catalog}
+        schema: ${resources.schemas.ops.name}
+        name: pipeline_event_log

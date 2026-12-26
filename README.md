@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/jharaghwendra/sports-odds-kafka-databricks/actions/workflows/ci.yml/badge.svg)](https://github.com/jharaghwendra/sports-odds-kafka-databricks/actions/workflows/ci.yml)
 
-A near-real-time data platform for **sports live-betting data**. Live match events and live odds are streamed through **Apache Kafka (Confluent Cloud)** and processed with **Databricks Lakeflow Declarative Pipelines** into a **Delta Lake Bronze / Silver / Gold** medallion architecture on **Unity Catalog**. The project is deployed as code with **Databricks Asset Bundles** and **GitHub Actions**.
+A near-real-time data platform for **sports live-betting data**. Live match events and live odds are streamed through **Apache Kafka (Aiven for Apache Kafka)** and processed with **Databricks Lakeflow Declarative Pipelines** into a **Delta Lake Bronze / Silver / Gold** medallion architecture on **Unity Catalog**. The project is deployed as code with **Databricks Asset Bundles** and **GitHub Actions**.
 
 > 🚧 **Status: in progress.** This is a portfolio project. See the [roadmap](#roadmap) for what is built and what is planned.
 > All data is **synthetic**: no real provider feeds, payloads or credentials are used.
@@ -51,16 +51,16 @@ Design rationale: [`docs/design-decisions.md`](docs/design-decisions.md).
 ## Key engineering concerns
 
 - **Ordering:** the Kafka key is `fixture_id`, so all events for a match land in the same partition in order. Gold current state is sequenced by `producer_sequence → provider_event_time → Kafka offset`, so late or duplicate events can never move it backwards.
-- **Data contracts:** versioned JSON Schemas (`schema_version`) enforced as pipeline expectations, with a dedicated quarantine table.
+- **Data contracts:** versioned JSON Schemas (`schema_version`) mirrored as Spark `StructType`s and enforced by named Silver rules, with a dedicated quarantine table.
 - **Replayability:** immutable Bronze, Kafka retention and checkpoints managed together.
-- **Lineage:** every Gold row can be traced back to its Kafka topic, partition, offset and event ID.
+- **Lineage:** every Gold row can be traced back to its Kafka cluster, topic, partition, offset and event ID.
 - **Testing:** a synthetic producer injects duplicates, out-of-order and malformed events at configurable rates to prove the guarantees above.
 
 ## Tech stack
 
 | Area | Technology |
 |---|---|
-| Streaming | Apache Kafka on Confluent Cloud (SASL_SSL) |
+| Streaming | Apache Kafka on Aiven (SASL_SSL with SCRAM-SHA-256; Confluent Cloud until its trial ended, DD-17) |
 | Processing | Databricks Lakeflow Declarative Pipelines, Spark Structured Streaming (serverless) |
 | Storage & governance | Delta Lake, Unity Catalog |
 | Orchestration | Databricks Jobs |
@@ -74,20 +74,20 @@ Design rationale: [`docs/design-decisions.md`](docs/design-decisions.md).
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
-Copy-Item .env.example .env        # then fill in your Confluent Cloud bootstrap, API key and secret
+Copy-Item .env.example .env        # then fill in your Kafka bootstrap, username, password and CA file path
 ```
 
 ```powershell
 # Print events as JSON lines (no Kafka needed)
 python -m producer --dry-run --seed 42 --fixtures 2
 
-# Publish four full matches to Confluent Cloud
+# Publish four full matches to the Kafka cluster in .env
 python -m producer --seed 42
 
 # Publish with data-quality faults to exercise the pipeline
 python -m producer --seed 42 --duplicates 0.05 --out-of-order 0.1 --invalid-rate 0.03 --late-rate 0.02
 
-# Local Kafka instead of Confluent Cloud (Docker)
+# Local Kafka instead of the cloud cluster (Docker)
 docker compose -f infra/docker-compose.kafka.yml up -d
 python -m producer --local --seed 42
 ```
@@ -125,14 +125,28 @@ python -m ruff check .      # lint
 | `tests/contract/` | Every generated event validates against `schemas/*.json`; every injected invalid record is rejected |
 | `tests/unit/test_simulator.py` | Match flow, Kafka key, per-fixture sequence and event-time ordering, bookmaker margin, suspension on goals, reproducibility |
 | `tests/unit/test_faults.py` | Each fault type with controlled randomness: invalid, duplicate, late, reordered |
-| `tests/unit/test_kafka_publisher.py` | Confluent vs local settings, reliability settings, delivery receipts |
+| `tests/unit/test_kafka_publisher.py` | Cloud (SASL, mechanism, CA file) vs local settings, reliability settings, delivery receipts |
 | `tests/unit/test_cli.py` | Option validation, dry-run output, exit codes, using a fake publisher |
+| `tests/unit/test_event_schemas.py` | Silver `StructType`s match the JSON Schemas: fields, required fields, types (no Spark session needed) |
+| `tests/unit/test_rules.py` | All 12 reason codes in DD-05 order; every producer fault caught by a rule; generated SQL |
 
 ## Deploy to Databricks
 
-The pipeline and its schemas are deployed with a **Databricks Asset Bundle** ([`databricks.yml`](databricks.yml),
-[`resources/`](resources/)). The pipeline is serverless and triggered: each update reads what is new in Kafka,
-then stops.
+The pipelines and their schemas are deployed with a **Databricks Asset Bundle** ([`databricks.yml`](databricks.yml),
+[`resources/`](resources/)). There is one serverless, triggered pipeline per medallion layer (DD-16). Each update
+processes what is new in its source, then stops. A Job runs the layers in order.
+
+| Pipeline | Source → tables | Why separate |
+|---|---|---|
+| **Bronze ingest** (`sports_odds_bronze_ingest_<target>`) | Kafka → `bronze.sports_events` | Raw data keeps landing even when later layers are broken; Kafka keeps only 7 days |
+| **Silver transform** (`sports_odds_silver_transform_<target>`) | Bronze → Silver | Keeps processing what Bronze already holds even when Kafka is unreachable |
+| **Gold transform** (`sports_odds_gold_transform_<target>`, next phase) | Silver → Gold | Small, Gold-only code; its own run status and history |
+
+The **medallion Job** (`sports_odds_medallion_<target>`, [`resources/sports_odds.job.yml`](resources/sports_odds.job.yml))
+runs `bronze_ingest → silver_transform`, with Gold and data-quality tasks added in their phases. It has one run
+at a time, retries and timeouts per task, failure e-mails to the deploying user, and a paused hourly schedule.
+Silver runs even if Bronze ingest fails (`run_if: ALL_DONE`), so an unreachable Kafka never blocks the rest.
+Inside each pipeline, Lakeflow orders the tables itself; the Job orders only the pipelines.
 
 **One-time setup**
 
@@ -141,52 +155,76 @@ then stops.
 2. Create the catalog `sports_odds_dev` in Catalog Explorer, using **Default Storage**. The catalog is a
    prerequisite and is not managed by the bundle: on Databricks Free Edition, catalogs on Default Storage can
    only be created in the UI.
-3. Store the Kafka connection in a secret scope (the CLI prompts for each value, so nothing lands in shell
-   history):
+3. Create the topics `sports.livegame.v1` and `sports.liveodds.v1` on the Kafka cluster (2 partitions on the
+   Aiven free plan, 7 days retention, cleanup `delete`).
+4. Store the Kafka connection in a secret scope (the CLI prompts for each value, so nothing lands in shell
+   history; the CA certificate is piped from its file):
 
    ```powershell
    databricks secrets create-scope sports-kafka --profile <profile>
-   databricks secrets put-secret sports-kafka bootstrap  --profile <profile>
-   databricks secrets put-secret sports-kafka api_key    --profile <profile>
-   databricks secrets put-secret sports-kafka api_secret --profile <profile>
+   databricks secrets put-secret sports-kafka bootstrap --profile <profile>   # <host>:<SASL port>
+   databricks secrets put-secret sports-kafka username  --profile <profile>
+   databricks secrets put-secret sports-kafka password  --profile <profile>
+   Get-Content -Raw <path>\ca.pem | databricks secrets put-secret sports-kafka ca_pem --profile <profile>
    ```
+
+   [`notebooks/00_kafka_connectivity_check.py`](notebooks/00_kafka_connectivity_check.py) checks the secrets and
+   the connection from serverless compute before the pipelines run.
 
 **Deploy and run**
 
 ```powershell
 databricks bundle validate -t dev --profile <profile>
-databricks bundle deploy   -t dev --profile <profile>   # creates bronze/silver/gold/ops schemas + the pipeline
-databricks bundle run sports_odds_pipeline -t dev --profile <profile>
+databricks bundle deploy   -t dev --profile <profile>   # schemas, pipelines and the medallion Job
+databricks bundle run sports_odds_medallion -t dev --profile <profile>   # Job: all layers, in order
+databricks bundle run sports_odds_pipeline  -t dev --profile <profile>   # Bronze ingest only: Kafka  -> Bronze
+databricks bundle run sports_odds_silver    -t dev --profile <profile>   # Silver only:        Bronze -> Silver
 ```
 
-| Target | Catalog | Pipeline | Notes |
+| Target | Catalog | Pipelines and Job | Notes |
 |---|---|---|---|
-| `dev` (default) | `sports_odds_dev` | `sports_odds_pipeline_dev` | Development pipeline settings |
-| `prod` | `sports_odds_prod` | `sports_odds_pipeline_prod` | Production mode |
+| `dev` (default) | `sports_odds_dev` | `sports_odds_bronze_ingest_dev`, `sports_odds_silver_transform_dev`, `sports_odds_medallion_dev` | Development pipeline settings, schedules paused |
+| `prod` | `sports_odds_prod` | `sports_odds_bronze_ingest_prod`, `sports_odds_silver_transform_prod`, `sports_odds_medallion_prod` | Production mode |
 
 Both targets use the same schema and table names, so `sports_odds_dev.bronze.sports_events` and
-`sports_odds_prod.bronze.sports_events` have the same structure. The pipeline publishes its event log to
-`ops.pipeline_event_log`, which holds run history, data-quality results and Kafka progress.
+`sports_odds_prod.bronze.sports_events` have the same structure. Each pipeline publishes its event log to `ops`:
+`ops.pipeline_event_log` (Bronze ingest: Kafka progress, Bronze checks) and `ops.silver_event_log`
+(Silver checks). The Bronze ingest pipeline has `prevent_destroy`: deleting it would drop Bronze, the only
+durable copy of the Kafka data. Its bundle resource key is still `sports_odds_pipeline`, because renaming a key
+would re-create the pipeline.
 
-**Bronze** (`bronze.sports_events`, [`src/pipelines/bronze.py`](src/pipelines/bronze.py)) reads both topics
+**Bronze** (`bronze.sports_events`, [`src/pipelines/bronze/bronze.py`](src/pipelines/bronze/bronze.py)) reads both topics
 into one append-only table:
-- It keeps the Kafka position, key, headers and raw value of every record, including malformed ones.
+- It keeps the Kafka cluster, position, key, headers and raw value of every record, including malformed ones.
+- Each Kafka cluster has its own append flow and checkpoint. The flow `kafka_aiven` reads Aiven; the 511
+  records read from Confluent Cloud in Phase 3 stay in the table with `kafka_cluster` = NULL (DD-17).
 - It marks each record `parsed` or `invalid_json`, and extracts a few fields best-effort.
 - Warn-only expectations (`valid_json`, `has_event_key`, `has_event_id`, `known_event_type`) count problems
   without dropping rows. Contract rules and quarantine are Silver's job.
 - Full refresh is disabled, so Bronze can't be truncated (Kafka keeps data for 7 days only).
 
+**Silver** ([`src/pipelines/silver/silver.py`](src/pipelines/silver/silver.py)) routes every Bronze record to exactly one
+table:
+- `silver.livegame_events` or `silver.liveodds_events`: valid records, typed and deduplicated on `event_id`.
+- `silver.sports_events_quarantine`: every invalid record, with all the reason codes it failed and the first one.
+
+The payload `StructType`s and the 12 rules live in [`src/lakehouse/`](src/lakehouse/) and are
+unit-tested against the JSON Schemas. A record that breaks a rule is never dropped and never fails the stream.
+
 ## Roadmap
 
 - [x] Architecture, data contracts and Bronze/Silver/Gold table design
-- [x] Kafka topics provisioned on Confluent Cloud
-- [x] Connectivity validated: Confluent Cloud → Databricks serverless
+- [x] Kafka topics provisioned (Confluent Cloud, then Aiven after the Confluent trial ended)
+- [x] Connectivity validated: Kafka → Databricks serverless (Confluent Cloud, then Aiven with SASL/SCRAM + CA)
 - [x] Synthetic producer: realistic match simulation, reliable delivery, reproducible seeds, fault injection
 - [x] Contract and unit tests (pytest)
 - [x] CI with GitHub Actions (lint, format, tests on Python 3.10 and 3.12)
 - [x] Databricks Asset Bundle (dev / prod targets)
 - [x] Bronze ingestion from Kafka (verified end to end: every record and every injected fault reconciled)
-- [ ] Silver validation, deduplication and quarantine
+- [x] Silver validation, deduplication and quarantine (verified per Kafka cluster: Confluent 511 = 497 valid +
+  7 quarantined + 7 duplicates; Aiven 511 = 499 + 6 + 6)
+- [x] Kafka provider moved from Confluent Cloud to Aiven without losing or re-reading Bronze data (DD-17)
+- [x] Medallion Job: one pipeline per layer, retries, Silver runs even when Kafka ingest fails
 - [ ] Gold current state, history and metrics
 - [ ] Orchestrated job with data-quality checks
 - [ ] Databricks SQL dashboards (fixture board, odds monitor, feed health)
@@ -204,8 +242,9 @@ Folders are added as each roadmap item is completed:
 ├── infra/           # local Kafka (Docker Compose)
 ├── tools/           # operational utilities (connectivity check)
 ├── notebooks/       # Databricks notebooks
-├── src/pipelines/   # Lakeflow pipeline source (bronze.py)
-├── resources/       # Asset Bundle resources: schemas and pipeline
+├── src/pipelines/   # Lakeflow pipeline source, one folder per layer: bronze/bronze.py, silver/silver.py
+├── src/lakehouse/   # event schemas (StructType) and validation rules used by the pipelines (unit-tested)
+├── resources/       # Asset Bundle resources: schemas, one pipeline per layer, the medallion Job
 ├── tests/           # unit and contract tests (pytest)
 └── databricks.yml   # Asset Bundle configuration (dev / prod targets)
 ```

@@ -1,8 +1,10 @@
-# Databricks Asset Bundle: deploys the Unity Catalog objects and the Lakeflow pipeline.
+# Databricks Asset Bundle: deploys the Unity Catalog objects, the layer pipelines and the medallion Job.
 #
 #   databricks bundle validate -t dev --profile <your-profile>
 #   databricks bundle deploy   -t dev --profile <your-profile>
-#   databricks bundle run sports_odds_pipeline -t dev --profile <your-profile>
+#   databricks bundle run sports_odds_medallion -t dev --profile <your-profile>   # Job: Bronze -> Silver, in order
+#   databricks bundle run sports_odds_pipeline  -t dev --profile <your-profile>   # Bronze ingest only: Kafka -> Bronze
+#   databricks bundle run sports_odds_silver    -t dev --profile <your-profile>   # Silver only:   Bronze -> Silver
 #
 # The workspace host is intentionally not set here: it comes from the CLI profile (or DATABRICKS_HOST in CI),
 # so no workspace-specific details are committed to the public repository.
@@ -13,7 +15,7 @@ bundle:
 include:
   - resources/*.yml
 
-# Upload only what the pipeline needs. Git-ignored files (e.g. .env) are never uploaded.
+# Upload only what the pipelines need. Git-ignored files (e.g. .env) are never uploaded.
 sync:
   exclude:
     - .github/**
@@ -34,11 +36,20 @@ variables:
   catalog:
     description: Unity Catalog catalog for this environment (DD-01). Must exist before deploy (created once in the UI).
   secret_scope:
-    description: Databricks secret scope holding the Kafka bootstrap, api_key and api_secret.
+    description: Databricks secret scope holding the Kafka bootstrap, username, password and ca_pem (DD-17).
     default: sports-kafka
-  kafka_topics:
-    description: Comma-separated Kafka topics read into Bronze.
-    default: sports.livegame.v1,sports.liveodds.v1
+  kafka_cluster:
+    description: Name of the Kafka cluster Bronze reads, stored in bronze.sports_events.kafka_cluster (DD-17).
+    default: aiven
+  kafka_sasl_mechanism:
+    description: SASL mechanism of the Kafka cluster (SCRAM-SHA-256, SCRAM-SHA-512 or PLAIN).
+    default: SCRAM-SHA-256
+  livegame_topic:
+    description: Kafka topic with live-game events.
+    default: sports.livegame.v1
+  liveodds_topic:
+    description: Kafka topic with live-odds events.
+    default: sports.liveodds.v1
   starting_offsets:
     description: Where a brand-new Bronze stream starts reading. After the first run, the checkpoint decides.
     default: earliest

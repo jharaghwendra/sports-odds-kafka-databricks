@@ -1,4 +1,4 @@
-"""Phase 0 connectivity check: publish test messages to Confluent Cloud.
+"""Connectivity check: publish test messages to the cloud Kafka cluster (Aiven; Confluent Cloud until DD-17).
 
 Reads credentials from a local, git-ignored ``.env`` (see ``.env.example``),
 verifies authentication and topic metadata, publishes N small JSON messages and
@@ -20,7 +20,8 @@ from datetime import datetime, timezone
 from confluent_kafka import KafkaError, KafkaException, Message, Producer
 from dotenv import load_dotenv
 
-REQUIRED_ENV = ("KAFKA_BOOTSTRAP_SERVERS", "KAFKA_API_KEY", "KAFKA_API_SECRET")
+REQUIRED_ENV = ("KAFKA_BOOTSTRAP_SERVERS", "KAFKA_USERNAME", "KAFKA_PASSWORD")
+DEFAULT_SASL_MECHANISM = "SCRAM-SHA-256"
 
 
 class DeliveryTracker:
@@ -57,22 +58,31 @@ def build_config() -> dict:
     for name in REQUIRED_ENV:
         if not os.getenv(name):
             missing.append(name)
+
     if missing:
         raise SystemExit(
             "Missing environment variables: " + ", ".join(missing) + ". Copy .env.example to .env and fill it in."
         )
 
-    return {
+    config = {
         "bootstrap.servers": os.environ["KAFKA_BOOTSTRAP_SERVERS"],
         "security.protocol": "SASL_SSL",
-        "sasl.mechanisms": "PLAIN",
-        "sasl.username": os.environ["KAFKA_API_KEY"],
-        "sasl.password": os.environ["KAFKA_API_SECRET"],
+        "sasl.mechanisms": os.getenv("KAFKA_SASL_MECHANISM", DEFAULT_SASL_MECHANISM),
+        "sasl.username": os.environ["KAFKA_USERNAME"],
+        "sasl.password": os.environ["KAFKA_PASSWORD"],
         "client.id": "sports-odds-connectivity-check",
         "acks": "all",
         "enable.idempotence": True,
         "message.timeout.ms": 30000,
     }
+
+    # Aiven's own CA certificate (ca.pem); without it the system's trusted CAs are used.
+    ca_location = os.getenv("KAFKA_SSL_CA_LOCATION")
+
+    if ca_location:
+        config["ssl.ca.location"] = ca_location
+
+    return config
 
 
 def main() -> int:
