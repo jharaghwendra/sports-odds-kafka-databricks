@@ -143,10 +143,20 @@ processes what is new in its source, then stops. A Job runs the layers in order.
 | **Gold transform** (`sports_odds_gold_transform_<target>`) | Silver → Gold | Small, Gold-only code; its own run status and history |
 
 The **medallion Job** (`sports_odds_medallion_<target>`, [`resources/sports_odds.job.yml`](resources/sports_odds.job.yml))
-runs `bronze_ingest → silver_transform → gold_transform`, with a data-quality task added in its phase. It has one
-run at a time, retries and timeouts per task, failure e-mails to the deploying user, and a paused hourly schedule.
+runs `bronze_ingest → silver_transform → gold_transform → dq_checks`. It has one run at a time, retries and
+timeouts per task, failure e-mails to the deploying user, and a paused hourly schedule.
 Silver runs even if Bronze ingest fails (`run_if: ALL_DONE`), so an unreachable Kafka never blocks the rest.
 Gold runs only after a successful Silver update, so it never builds on a failed one.
+`dq_checks` is a SQL task ([`src/dq/dq_checks.sql`](src/dq/dq_checks.sql), DD-19). It runs 9 checks:
+- every Kafka record routed exactly once;
+- unique event IDs;
+- every injected fault quarantined with its reason;
+- no Gold row behind its latest event;
+- a gap-free history;
+- reconciled feed-health windows;
+- complete partitions.
+
+Every result goes to `ops.dq_check_results`. The task fails the run, and sends the e-mail, if any check fails.
 Inside each pipeline, Lakeflow orders the tables itself; the Job orders only the pipelines.
 
 **One-time setup**
@@ -177,7 +187,9 @@ Inside each pipeline, Lakeflow orders the tables itself; the Job orders only the
 ```powershell
 databricks bundle validate -t dev --profile <profile>
 databricks bundle deploy   -t dev --profile <profile>   # schemas, pipelines and the medallion Job
-databricks bundle run sports_odds_medallion -t dev --profile <profile>   # Job: all layers, in order
+databricks bundle run sports_odds_medallion -t dev --profile <profile>   # Job: all layers + DQ checks
+# Test the failure alert: adds one check that always fails (red run, failure e-mail)
+databricks bundle run sports_odds_medallion -t dev --profile <profile> --params dq_force_failure=true
 databricks bundle run sports_odds_pipeline  -t dev --profile <profile>   # Bronze ingest only: Kafka  -> Bronze
 databricks bundle run sports_odds_silver    -t dev --profile <profile>   # Silver only:        Bronze -> Silver
 databricks bundle run sports_odds_gold      -t dev --profile <profile>   # Gold only:          Silver -> Gold
@@ -244,7 +256,8 @@ The match tables cover fixtures with unique IDs (`fx-…`, DD-18). The feed-heal
 - [x] Medallion Job: one pipeline per layer, retries, Silver runs even when Kafka ingest fails
 - [x] Gold current state (SCD 1), fixture history (SCD 2) and metrics (verified: no current row behind its
   highest-sequence event; history without gaps; every feed-health window reconciles)
-- [ ] Orchestrated job with data-quality checks
+- [x] Orchestrated job with data-quality checks (9 SQL checks every run, results in `ops.dq_check_results`,
+  failure alert tested with `dq_force_failure`)
 - [ ] Databricks SQL dashboards (fixture board, odds monitor, feed health)
 - [ ] Python reference settlement service (stretch)
 
@@ -262,6 +275,7 @@ Folders are added as each roadmap item is completed:
 ├── notebooks/       # Databricks notebooks
 ├── src/pipelines/   # Lakeflow pipeline source, one folder per layer: bronze/, silver/, gold/
 ├── src/lakehouse/   # event schemas (StructType) and validation rules used by the pipelines (unit-tested)
+├── src/dq/          # data-quality checks run by the medallion Job (SQL task)
 ├── resources/       # Asset Bundle resources: schemas, one pipeline per layer, the medallion Job
 ├── tests/           # unit and contract tests (pytest)
 └── databricks.yml   # Asset Bundle configuration (dev / prod targets)

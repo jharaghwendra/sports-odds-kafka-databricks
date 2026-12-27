@@ -20,6 +20,7 @@ Kafka topics ──► bronze.sports_events ──┬──► silver.livegame_e
                                         │                             └──► gold.bookmaker_live_metrics
                                         └──► silver.sports_events_quarantine
 bronze + silver + quarantine ──► gold.pipeline_quality_metrics, gold.kafka_partition_progress
+bronze + silver + gold ──► (dq_checks task) ──► ops.dq_check_results
 ```
 
 ---
@@ -311,3 +312,35 @@ over Bronze. Implementation: [`../src/pipelines/gold/feed_health.py`](../src/pip
 | `records_ingested` | BIGINT | Total records ingested from this partition. |
 | `latest_kafka_timestamp` | TIMESTAMP | Kafka record timestamp of the newest record. |
 | `latest_ingested_at` | TIMESTAMP | When the newest record was ingested. |
+
+---
+
+## Ops
+
+### `ops.dq_check_results`
+
+One row per data-quality check per Job run, written by the `dq_checks` task (DD-19). Created by the check file
+itself (`CREATE TABLE IF NOT EXISTS`), not by a pipeline. Unique key: (`run_id`, `check_name`); a repaired run
+replaces its own earlier rows. Implementation: [`../src/dq/dq_checks.sql`](../src/dq/dq_checks.sql).
+
+| Column | Type | Definition |
+|---|---|---|
+| `run_id` | STRING | Job run that ran the checks. |
+| `check_name` | STRING | Check name, e.g. `gold_fixture_no_regression`. |
+| `layer` | STRING | Layer the check protects: `silver`, `gold`, or `test` for the alert test. |
+| `failing_rows` | BIGINT | Rows that break the rule; 0 means passed. |
+| `passed` | BOOLEAN | `failing_rows = 0`. |
+| `checked_at` | TIMESTAMP | When the check ran. |
+
+| Check | Rule (0 failing rows = pass) |
+|---|---|
+| `silver_every_record_routed` | Every Bronze record is in a Silver event table, in quarantine, or a duplicate of an `event_id` that is in Silver; none is in both (DD-04). |
+| `silver_unique_event_id` | No `event_id` twice across both Silver event tables (DD-06). |
+| `silver_fault_reason_mapping` | Every injected invalid fault is in quarantine with its expected reason (DD-05). |
+| `gold_fixture_no_regression` | Every `live_fixture_current` row is the highest-sequence Silver event of its fixture (DD-07). |
+| `gold_odds_no_regression` | The same for every `live_odds_current` selection. |
+| `gold_history_open_version` | Exactly one open version per fixture, equal to the current row. |
+| `gold_history_no_gaps` | Each history version ends where the next one starts. |
+| `gold_quality_window_reconciles` | Every `pipeline_quality_metrics` window: input = valid + duplicates + quarantined. |
+| `gold_partition_progress_complete` | `records_ingested = latest_offset + 1` for every partition. |
+| `dq_force_failure` | Only when the Job parameter `dq_force_failure = true`: always fails, to test the alert. |

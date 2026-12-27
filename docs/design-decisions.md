@@ -23,6 +23,7 @@ from these decisions is in [`../schemas/bronze-silver-gold.md`](../schemas/bronz
 | [DD-16](#dd-16-pipeline-boundaries) | One pipeline per medallion layer, run in order by one Job | Accepted |
 | [DD-17](#dd-17-kafka-provider-aiven) | Aiven Kafka (SASL/SCRAM + CA); one Bronze append flow per cluster; `kafka_cluster` lineage | Accepted |
 | [DD-18](#dd-18-unique-fixture-ids-and-gold-scope) | Fixture IDs unique per producer run; Gold covers only those fixtures | Accepted |
+| [DD-19](#dd-19-data-quality-checks-as-a-job-task) | Data-quality checks as a SQL task: record every result, fail the run, no retry | Accepted |
 
 ---
 
@@ -257,8 +258,8 @@ dependency: Gold always needs Silver.
 - **Silver transform** (`sports_odds_silver_transform_<target>`): Bronze → Silver, reading Bronze as a stream;
 - **Gold transform** (`sports_odds_gold_transform_<target>`): Silver → Gold. It reads the Silver event tables
   as streams for the AUTO CDC tables, and reads Bronze, Silver and quarantine in batch for the feed-health views;
-- **Medallion Job** (`sports_odds_medallion_<target>`): `bronze_ingest → silver_transform → gold_transform`
-  (`→ dq_checks` in its own phase), as pipeline tasks with `depends_on`.
+- **Medallion Job** (`sports_odds_medallion_<target>`): `bronze_ingest → silver_transform → gold_transform →
+  dq_checks`: three pipeline tasks and a SQL task (DD-19), with `depends_on`.
 
 The names follow the medallion layers, listed first so pipelines sort in layer order, plus their role. Each layer
 has its own code folder (`src/pipelines/<layer>/`), so every pipeline's code stays small and focused.
@@ -350,3 +351,33 @@ appear in Gold.
   look out of order against the previous run. Read these two metrics on runs with unique IDs.
 - Two runs with the same start time and prefix share fixture IDs again, so a new demo run needs a new start
   time (the default when `--start-time` is left out) or its own `--fixture-prefix`.
+
+## DD-19: Data-quality checks as a Job task
+
+**Context.** Phases 4 and 5 were verified with SQL run by hand: reconciliation, unique event IDs, the fault to
+reason mapping, no Gold regression, a gap-free history. Nothing re-ran them on later data, and a broken invariant
+would only show up in a dashboard. Lakeflow expectations check single rows; most of these checks compare tables.
+
+**Decision.**
+- A fourth Job task, `dq_checks`, after `gold_transform` (default `run_if: ALL_SUCCESS`, so it judges a
+  complete, successful run). It is a **SQL task**: the file [`src/dq/dq_checks.sql`](../src/dq/dq_checks.sql) runs
+  on the workspace's serverless SQL warehouse, which the bundle finds by name (variable `dq_warehouse_id`).
+- Each check counts the rows that break one rule and writes a row to `ops.dq_check_results`. The last statement
+  calls `raise_error` when any check of the run failed: the task fails, the run is red, and the Job's failure
+  e-mail goes out. Results are written first, so a failed run still has its full record.
+- Parameters are named markers (`:catalog`, `:run_id`, `:force_failure`). A repaired run keeps its `run_id`
+  and replaces its own earlier rows.
+- `max_retries: 0`: a failed check is a data problem, and a retry would give the same answer.
+- The Job parameter `dq_force_failure` (default `false`) adds a check that always fails, to test the alert
+  without breaking data.
+- Checks are written against our invariants, not the producer: `silver_fault_reason_mapping` checks injected
+  faults → quarantine only, because a real feed sends bad records without a fault header.
+
+**Consequences.**
+- Every Job run proves the guarantees of DD-04 to DD-07, DD-12 and DD-13 again, on all the data.
+- `ops.dq_check_results` is the history of data quality, ready for a dashboard.
+- The checks read whole tables. That takes seconds at this volume; at scale, they would be limited to recent
+  data (for example the last day of `ingest_date`).
+- The first check after a pause waits 1–2 minutes for the warehouse to start.
+- Verified on Databricks: a normal run passed all 9 checks; a run with `dq_force_failure = true` recorded
+  the 9 passes plus the forced failure, and failed the task.
