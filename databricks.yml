@@ -5,6 +5,7 @@
 #   databricks bundle run sports_odds_medallion -t dev --profile <your-profile>   # Job: Bronze -> Silver, in order
 #   databricks bundle run sports_odds_pipeline  -t dev --profile <your-profile>   # Bronze ingest only: Kafka -> Bronze
 #   databricks bundle run sports_odds_silver    -t dev --profile <your-profile>   # Silver only:   Bronze -> Silver
+#   databricks bundle run sports_odds_gold      -t dev --profile <your-profile>   # Gold only:     Silver -> Gold
 #
 # The workspace host is intentionally not set here: it comes from the CLI profile (or DATABRICKS_HOST in CI),
 # so no workspace-specific details are committed to the public repository.
@@ -50,6 +51,11 @@ variables:
   liveodds_topic:
     description: Kafka topic with live-odds events.
     default: sports.liveodds.v1
+  gold_fixture_prefix:
+    description: >-
+      Gold reads only fixtures whose ID starts with this prefix (DD-18). The producer writes unique IDs
+      (fx-<start time>-0001) since Phase 5; older test runs reused fixture-0001 and stay out of Gold.
+    default: fx-
   starting_offsets:
     description: Where a brand-new Bronze stream starts reading. After the first run, the checkpoint decides.
     default: earliest

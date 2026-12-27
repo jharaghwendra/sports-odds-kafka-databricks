@@ -22,6 +22,7 @@ from these decisions is in [`../schemas/bronze-silver-gold.md`](../schemas/bronz
 | [DD-15](#dd-15-producer_sequence-semantics) | `producer_sequence` is per fixture, shared across both topics | Accepted |
 | [DD-16](#dd-16-pipeline-boundaries) | One pipeline per medallion layer, run in order by one Job | Accepted |
 | [DD-17](#dd-17-kafka-provider-aiven) | Aiven Kafka (SASL/SCRAM + CA); one Bronze append flow per cluster; `kafka_cluster` lineage | Accepted |
+| [DD-18](#dd-18-unique-fixture-ids-and-gold-scope) | Fixture IDs unique per producer run; Gold covers only those fixtures | Accepted |
 
 ---
 
@@ -136,8 +137,18 @@ only the lineage offset can differ when both arrive in the same micro-batch.
 `(producer_sequence, provider_event_time, source_offset)`. This is implemented as the `sequence_by` of an AUTO
 CDC flow (SCD type 1).
 
+The same sequence drives the SCD type 2 flow of `gold.live_fixture_history`. There, a late record is placed
+between the versions it belongs to instead of being ignored. A new version starts only when the match state
+changes (status, period, score, teams); clock, sequence and lineage changes update the open version in place.
+
 **Consequences.** An older record can never overwrite a newer one, whatever the arrival order. All events of a
 fixture share a partition (key = `fixture_id`), so the offset is a valid final tie-break.
+- `__START_AT` / `__END_AT` of the history table take the type of the sequence: they are structs, read as
+  `__START_AT.producer_sequence`.
+- History granularity follows the feed: when one event carries two changes (a goal reported with the final
+  whistle), they become one version. Verified in Phase 5 on `fx-20261226T132013-0003`.
+- Verified in Phase 5 on a run with late, reordered and duplicate events: every current row equals the
+  highest-sequence Silver event of its key, and the history versions have no gaps or overlaps.
 
 ## DD-08: Price rule for suspended selections
 
@@ -162,12 +173,14 @@ selection is suspended. No contract version change needed.
 
 **Context.** `gold_bookmaker_live_metrics` groups by sport and competition, but odds events don't carry them.
 
-**Decision.** Build the metrics as a **materialized view** that joins odds to a fixture dimension: the latest
-`sport`, `competition`, `home_team` and `away_team` per `fixture_id` from `silver.livegame_events`. Odds for a
-fixture with no valid live-game event yet are reported under `unknown`.
+**Decision.** Build the metrics as a **materialized view** that joins odds to a fixture dimension. The
+dimension is `gold.live_fixture_current`: it already holds the latest valid `sport` and `competition` per
+`fixture_id`, so no second copy is built. Odds for a fixture with no valid live-game event yet are reported under
+`unknown`.
 
 **Consequences.** No stream-stream join and no join state to manage. The view is recomputed on each pipeline
-update, which is cheap at this data volume.
+update, which is cheap at this data volume. Serverless chooses a full recompute for the Gold views
+(`calculated_at = current_timestamp()` is non-deterministic); at this volume it takes a few seconds.
 
 ## DD-11: Trading KPIs and feed health are separate
 
@@ -242,9 +255,10 @@ dependency: Gold always needs Silver.
 **Decision.** One pipeline per medallion layer, run in order by one Job:
 - **Bronze ingest** (`sports_odds_bronze_ingest_<target>`): Kafka → `bronze.sports_events`;
 - **Silver transform** (`sports_odds_silver_transform_<target>`): Bronze → Silver, reading Bronze as a stream;
-- **Gold transform** (`sports_odds_gold_transform_<target>`, Gold phase): Silver → Gold;
-- **Medallion Job** (`sports_odds_medallion_<target>`): `bronze_ingest → silver_transform → gold_transform →
-  dq_checks`, as pipeline tasks with `depends_on`.
+- **Gold transform** (`sports_odds_gold_transform_<target>`): Silver → Gold. It reads the Silver event tables
+  as streams for the AUTO CDC tables, and reads Bronze, Silver and quarantine in batch for the feed-health views;
+- **Medallion Job** (`sports_odds_medallion_<target>`): `bronze_ingest → silver_transform → gold_transform`
+  (`→ dq_checks` in its own phase), as pipeline tasks with `depends_on`.
 
 The names follow the medallion layers, listed first so pipelines sort in layer order, plus their role. Each layer
 has its own code folder (`src/pipelines/<layer>/`), so every pipeline's code stays small and focused.
@@ -254,7 +268,7 @@ pipeline-level version of a script-per-table Job, with far less configuration.
 
 Job settings:
 - `max_concurrent_runs: 1`, so two runs never write the same tables at once;
-- retries and timeouts on every task (Bronze ingest: 1 retry; Silver: 2). The Job owns the retry loop: the
+- retries and timeouts on every task (Bronze ingest: 1 retry; Silver and Gold: 2). The Job owns the retry loop: the
   Bronze pipeline's own automatic update retry is turned off (`pipelines.numUpdateRetryAttempts: 0`). With the
   default, one failing Job attempt ran six updates (about 14 minutes) while Kafka was unreachable;
 - failure e-mails to the deploying user (no address committed);
@@ -269,8 +283,8 @@ Job settings:
 - Each layer has its own run status and history, can be rerun alone, and can get its own schedule later.
 - One extra serverless start per layer per run: acceptable at this data volume.
 - If Silver fails, Gold keeps its last good data; the pipeline split isolates execution, not data dependency.
-- Each pipeline has its own event log in `ops` (`pipeline_event_log`, `silver_event_log`, later
-  `gold_event_log`). Unity Catalog lineage links them.
+- Each pipeline has its own event log in `ops` (`pipeline_event_log`, `silver_event_log`, `gold_event_log`).
+  Unity Catalog lineage links them.
 - Deleting a pipeline drops the tables it owns. The ingest pipeline therefore keeps its Phase 3 resource key
   (renaming the key would re-create it) and has `lifecycle.prevent_destroy`.
 
@@ -309,7 +323,30 @@ Bronze already held 511 Confluent records, its only copy. Moving to a new cluste
 - Silver reconciliation and lineage joins must include the cluster (`<=>` when NULL is possible).
 - Changing provider again only needs a new flow name, new secrets and a new `kafka_cluster` value.
 - The simulator restarts fixture IDs (`fixture-0001`, …) and `producer_sequence` on every run. Silver is not
-  affected, because new seeds give new `event_id`s. Gold current state (DD-07) must still decide how to keep
-  fixtures from different runs apart.
+  affected, because new seeds give new `event_id`s. Gold keeps fixtures from different runs apart with unique
+  fixture IDs (DD-18).
 - `synthetic_fault` can list several faults (`late,reordered`), so checks test membership, not equality.
 - The IP allowlist stays open: serverless has no fixed outbound IPs, and SASL plus TLS protect the connection.
+
+## DD-18: Unique fixture IDs and Gold scope
+
+**Context.** The simulator named fixtures `fixture-0001`, `fixture-0002`, … on every run and restarted
+`producer_sequence` at 1. Gold keys on `fixture_id`, so two runs would share one current row. The second run's
+early events have lower sequences than the first run's last ones and would be ignored: that run would never
+appear in Gold.
+
+**Decision.**
+- **Producer:** fixture IDs are unique per run, built from the run's start time: `fx-<yyyymmddThhmmss>-0001`.
+  The start time is already a CLI argument, so the same arguments still give the same IDs (deterministic replays).
+  `--fixture-prefix` overrides the prefix. Market and selection IDs are derived from the fixture ID and follow it.
+- **Gold scope:** Gold reads only fixtures whose ID starts with the bundle variable `gold_fixture_prefix` (`fx-`).
+  The earlier test runs stay in Bronze and Silver and are excluded from the Gold match tables.
+- **Feed health is not scoped:** `gold.pipeline_quality_metrics` and `gold.kafka_partition_progress` measure the
+  feed and cover every Bronze record, from every cluster.
+
+**Consequences.**
+- Every run is its own set of fixtures in Gold: 6 fixtures and 18 selections after the first two `fx-` runs.
+- On the older runs, the reused IDs inflate `out_of_order_events` and `late_events`: a new run's first events
+  look out of order against the previous run. Read these two metrics on runs with unique IDs.
+- Two runs with the same start time and prefix share fixture IDs again, so a new demo run needs a new start
+  time (the default when `--start-time` is left out) or its own `--fixture-prefix`.

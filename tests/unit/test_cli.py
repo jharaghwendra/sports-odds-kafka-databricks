@@ -142,8 +142,39 @@ def test_dry_run_prints_one_json_line_per_record(capsys):
     for line in lines:
         parsed = json.loads(line)
         assert set(parsed.keys()) == {"topic", "key", "value", "faults"}
-        assert parsed["key"] == "fixture-0001"
+        assert parsed["key"] == "fx-20260101T150000-0001"
     assert "Records: 8" in output.err
+
+
+# ---------- fixture IDs ----------
+
+
+def first_key(capsys, argv: list[str]) -> str:
+    """Run a dry run and return the Kafka key (the fixture_id) of the first record."""
+    cli.main(argv)
+    first_line = capsys.readouterr().out.splitlines()[0]
+    return json.loads(first_line)["key"]
+
+
+def test_fixture_ids_come_from_the_start_time_by_default(capsys):
+    key = first_key(capsys, DRY_RUN_ARGS)
+    assert key == "fx-20260101T150000-0001"
+
+
+def test_runs_with_different_start_times_get_different_fixture_ids(capsys):
+    # Same as DRY_RUN_ARGS, but the matches start one hour later.
+    later_run_args = list(DRY_RUN_ARGS)
+    later_run_args[-1] = "2026-01-01T16:00:00Z"
+
+    first_run_key = first_key(capsys, DRY_RUN_ARGS)
+    later_run_key = first_key(capsys, later_run_args)
+
+    assert first_run_key != later_run_key
+
+
+def test_fixture_prefix_can_be_overridden(capsys):
+    key = first_key(capsys, DRY_RUN_ARGS + ["--fixture-prefix", "fx-demo"])
+    assert key == "fx-demo-0001"
 
 
 def test_dry_run_output_is_reproducible(capsys):

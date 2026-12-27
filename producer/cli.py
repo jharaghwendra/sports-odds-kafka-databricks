@@ -23,7 +23,13 @@ from dotenv import load_dotenv
 from producer.faults import FaultSummary, apply_faults
 from producer.kafka_publisher import KafkaPublisher, PublishError, build_kafka_config
 from producer.records import OutgoingRecord
-from producer.simulator import EVENTS_PER_FIXTURE_STEP, STEP_SECONDS, STEPS_PER_MATCH, simulate_matches
+from producer.simulator import (
+    EVENTS_PER_FIXTURE_STEP,
+    STEP_SECONDS,
+    STEPS_PER_MATCH,
+    fixture_prefix_for,
+    simulate_matches,
+)
 
 DEFAULT_LIVEGAME_TOPIC = "sports.livegame.v1"
 DEFAULT_LIVEODDS_TOPIC = "sports.liveodds.v1"
@@ -47,6 +53,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--start-time",
         help="event time of the first step, ISO-8601 UTC, e.g. 2026-01-01T15:00:00Z "
         "(default: chosen so the simulated matches end now)",
+    )
+    parser.add_argument(
+        "--fixture-prefix",
+        help="prefix of the fixture IDs, e.g. 'fx-demo' gives fx-demo-0001 "
+        "(default: built from the start time, e.g. fx-20261226T143000, so every run has new fixture IDs)",
     )
     parser.add_argument("--duplicates", type=float, default=0.0, metavar="RATE", help="share of records sent twice")
     parser.add_argument("--out-of-order", type=float, default=0.0, metavar="RATE", help="share of records swapped")
@@ -180,6 +191,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Configuration error: {error}", file=sys.stderr)
         return 2
 
+    # Unique fixture IDs per run (DD-18). Built from the start time, so the same --seed and --start-time
+    # still give identical output.
+    fixture_prefix = args.fixture_prefix
+
+    if not fixture_prefix:
+        fixture_prefix = fixture_prefix_for(start_time)
+
     rng = random.Random(args.seed)
     records = simulate_matches(
         fixture_count=args.fixtures,
@@ -188,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
         rng=rng,
         livegame_topic=args.livegame_topic,
         liveodds_topic=args.liveodds_topic,
+        fixture_prefix=fixture_prefix,
     )
 
     late_shift = args.fixtures * EVENTS_PER_FIXTURE_STEP * LATE_DELAY_STEPS

@@ -27,6 +27,7 @@ Prerequisites: virtual environment active, project installed with `python -m pip
 | `--steps` | integer ≥ 1 | `21` | Simulation steps of 5 match-minutes; 21 = one full match |
 | `--seed` | integer | random | Makes goals, prices, event IDs and faults repeatable |
 | `--start-time` | ISO-8601 UTC | matches end "now" | Event time of the first step |
+| `--fixture-prefix` | text | `fx-<start time>` | Start of every fixture ID; unique per run by default (DD-18) |
 | `--duplicates` | rate 0–1 | `0` | Share of records sent twice |
 | `--out-of-order` | rate 0–1 | `0` | Share of records swapped with a nearby record |
 | `--invalid-rate` | rate 0–1 | `0` | Share of records broken so they fail the contract |
@@ -47,8 +48,8 @@ For example, the default 4 fixtures × 21 steps × 4 = **336 records**.
 
 ### `--fixtures`: how many matches
 
-Each fixture is one match (`fixture-0001`, `fixture-0002`, …) with two synthetic teams. All fixtures are simulated
-step by step at the same time, so their events are interleaved, as in a real live feed.
+Each fixture is one match (`fx-20260101T150000-0001`, `fx-20260101T150000-0002`, …) with two synthetic teams.
+All fixtures are simulated step by step at the same time, so their events are interleaved, as in a real live feed.
 
 ```powershell
 python -m producer --dry-run --seed 42 --fixtures 2       # 2 matches -> 168 records
@@ -97,6 +98,21 @@ Use it together with `--seed` for **byte-for-byte identical** output.
 python -m producer --dry-run --seed 42 --start-time 2026-01-01T15:00:00Z
 # first event 15:00:00.000Z; full-time event 16:40:00.080Z
 ```
+
+### `--fixture-prefix`: fixture IDs
+
+Every fixture ID is `<prefix>-0001`, `<prefix>-0002`, … The default prefix is built from the start time,
+`fx-<yyyymmddThhmmss>`, so every run has its own fixtures and Gold never mixes two runs into one current row
+(DD-18). Market and selection IDs start with the fixture ID, so they follow it. The same `--start-time` gives the
+same IDs, so repeatable runs stay repeatable.
+
+```powershell
+python -m producer --dry-run --seed 42 --start-time 2026-01-01T15:00:00Z   # fx-20260101T150000-0001, ...
+python -m producer --dry-run --seed 42 --fixture-prefix fx-demo            # fx-demo-0001, ...
+```
+
+Gold reads only fixtures whose ID starts with the bundle variable `gold_fixture_prefix` (default `fx-`), so a
+custom prefix must start with `fx-` to appear in Gold.
 
 ### `--duplicates`: exact re-sends
 
@@ -184,7 +200,7 @@ python -m producer --dry-run --seed 42 | Out-File -Encoding utf8 events.jsonl   
 Output line format:
 
 ```json
-{"topic":"sports.livegame.v1","key":"fixture-0001","value":{ "...event payload..." },"faults":[]}
+{"topic":"sports.livegame.v1","key":"fx-20261226T143000-0001","value":{ "...event payload..." },"faults":[]}
 ```
 
 `value` is plain text for `invalid_json` records. `faults` lists any injected faults.
