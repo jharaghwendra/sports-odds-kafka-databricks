@@ -1,0 +1,34 @@
+# Gold transform pipeline: Silver -> Gold (DD-16).
+# Reads the Silver event tables, which the Silver transform pipeline owns, as streams, plus Bronze and
+# quarantine for the feed-health views (read only, never written). The medallion Job
+# (resources/sports_odds.job.yml) runs it after Silver, and only when Silver succeeded.
+# Serverless and triggered: each update processes what is new in Silver, then stops.
+
+resources:
+  pipelines:
+    sports_odds_gold:
+      name: sports_odds_gold_transform_${bundle.target}
+      catalog: ${var.catalog}
+      schema: ${resources.schemas.gold.name}
+      serverless: true
+      continuous: false
+      channel: CURRENT
+      root_path: ../src/pipelines/gold
+      libraries:
+        - glob:
+            include: ../src/pipelines/gold/**
+
+      # Read in the pipeline code with spark.conf.get("sports....").
+      configuration:
+        # Bronze is read only by the feed-health views (gold/feed_health.py).
+        sports.schema.bronze: ${resources.schemas.bronze.name}
+        sports.schema.silver: ${resources.schemas.silver.name}
+        sports.schema.gold: ${resources.schemas.gold.name}
+        # Gold only takes fixtures whose ID starts with this prefix (DD-18).
+        sports.gold.fixture_prefix: ${var.gold_fixture_prefix}
+
+      # This pipeline's own event log (Gold data-quality results).
+      event_log:
+        catalog: ${var.catalog}
+        schema: ${resources.schemas.ops.name}
+        name: gold_event_log

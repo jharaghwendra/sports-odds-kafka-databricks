@@ -198,6 +198,7 @@ Key: `fixture_id`. Sequence: `(producer_sequence, provider_event_time, source_of
 | `source_partition` | INT | Kafka partition of the winning event. |
 | `source_offset` | BIGINT | Kafka offset of the winning event. |
 | `updated_at` | TIMESTAMP | Time this row was last changed. |
+| `source_cluster` | STRING | Kafka cluster of the winning event (DD-17). |
 
 ### `gold.live_odds_current`
 
@@ -221,39 +222,34 @@ One row per fixture, market and selection: its latest valid price. AUTO CDC flow
 | `source_partition` | INT | Kafka partition of the winning event. |
 | `source_offset` | BIGINT | Kafka offset of the winning event. |
 | `updated_at` | TIMESTAMP | Time this row was last changed. |
+| `source_cluster` | STRING | Kafka cluster of the winning event (DD-17). |
 
 ### `gold.live_fixture_history`
 
-Append-only history of every valid live-game event, including states that are no longer current. Used for audit,
-replay checks and settlement disputes. Unique key: `event_id` (guaranteed by Silver deduplication, within the
-limits of DD-06). Cluster by: `fixture_id`. Never updated; corrections arrive as later events.
+Every version of every fixture's match state, as a slowly changing dimension of type 2 (built with AUTO CDC,
+SCD type 2). Used for audit, replay checks and settlement disputes. Only fixtures in Gold scope (DD-18).
+Unique key: (`fixture_id`, `__START_AT`). Cluster by: `fixture_id`.
+
+- **New version:** only when the match state changes: `sport`, `competition`, `home_team`, `away_team`,
+  `status`, `period`, `home_score` or `away_score`.
+- **No new version:** when only `clock_seconds`, `last_event_time`, `producer_sequence`, the lineage columns or
+  `updated_at` change. The open version is updated in place, so it shows the clock of its latest event.
+- **Ordering:** the DD-07 sequence `(producer_sequence, last_event_time, source_offset)`. A late event is placed
+  where its sequence belongs, not at the end.
+- **Open version:** `__END_AT IS NULL`. Exactly one per fixture, equal to the `gold.live_fixture_current` row.
 
 | Column | Type | Definition |
 |---|---|---|
-| `event_id` | STRING | Event identifier. |
-| `fixture_id` | STRING | Match identifier. |
-| `sport` | STRING | Sport. |
-| `competition` | STRING | Competition. |
-| `home_team` | STRING | Home team. |
-| `away_team` | STRING | Away team. |
-| `status` | STRING | Status at this event. |
-| `period` | STRING | Period at this event. |
-| `clock_seconds` | INT | Match clock at this event. |
-| `home_score` | INT | Home score at this event. |
-| `away_score` | INT | Away score at this event. |
-| `provider_event_time` | TIMESTAMP | Event time. |
-| `producer_sequence` | BIGINT | Sequence, for ordering and replay. |
-| `source_topic` | STRING | Kafka topic. |
-| `source_partition` | INT | Kafka partition. |
-| `source_offset` | BIGINT | Kafka offset. |
-| `ingested_at` | TIMESTAMP | Bronze ingestion time. |
-| `recorded_at` | TIMESTAMP | Time the row was appended to history. |
+| `fixture_id` … `source_cluster` | | The same 18 columns as `gold.live_fixture_current`, valid for this version. Lineage columns name the latest event that belongs to the version. |
+| `__START_AT` | STRUCT | Sequence of the event that opened this version: `(producer_sequence, last_event_time, source_offset)`. |
+| `__END_AT` | STRUCT | Sequence of the event that opened the next version; NULL for the open version. |
 
 ### `gold.bookmaker_live_metrics`
 
 Trading-desk KPIs in 5-minute windows of event time, by sport and competition. Materialized view joining
-`silver.liveodds_events` to a fixture dimension built from `silver.livegame_events` (DD-10). Valid market
-activity only (DD-11). Cluster by: `window_start`.
+`silver.liveodds_events` to the fixture dimension `gold.live_fixture_current` (DD-10). Valid market activity
+only (DD-11), fixtures in Gold scope only (DD-18). Cluster by: `window_start`.
+Implementation: [`../src/pipelines/gold/bookmaker_metrics.py`](../src/pipelines/gold/bookmaker_metrics.py).
 
 | Column | Type | Definition |
 |---|---|---|
@@ -270,13 +266,18 @@ activity only (DD-11). Cluster by: `window_start`.
 
 ### `gold.pipeline_quality_metrics`
 
-Feed-health metrics in 5-minute windows of **Kafka time**, by topic. Materialized view over Bronze, Silver and
-quarantine. Metric definitions: DD-12. Cluster by: `window_start`.
+Feed-health metrics in 5-minute windows of **Kafka time**, by Kafka cluster and topic. Materialized view over
+Bronze, Silver and quarantine, covering every Bronze record (not limited to the Gold fixture scope). Metric
+definitions: DD-12. Cluster by: `window_start`.
+A Bronze record is valid if its Kafka position is in a Silver event table, quarantined if it is in quarantine,
+and a duplicate if it is in neither.
+Implementation: [`../src/pipelines/gold/feed_health.py`](../src/pipelines/gold/feed_health.py).
 
 | Column | Type | Definition |
 |---|---|---|
 | `window_start` | TIMESTAMP | Inclusive 5-minute window start (on `kafka_timestamp`). |
 | `window_end` | TIMESTAMP | Exclusive window end. |
+| `kafka_cluster` | STRING | Kafka cluster (`aiven`; NULL = Confluent Cloud, Phase 3) (DD-17). |
 | `kafka_topic` | STRING | Topic measured. |
 | `input_events` | BIGINT | Bronze records. |
 | `invalid_json_events` | BIGINT | Bronze records with `parse_status = 'invalid_json'`. |
@@ -290,14 +291,20 @@ quarantine. Metric definitions: DD-12. Cluster by: `window_start`.
 | `latest_kafka_timestamp` | TIMESTAMP | Newest Kafka record timestamp in the window. |
 | `calculated_at` | TIMESTAMP | View refresh time. |
 
-Reconciliation per topic and window: `input_events = valid_events + duplicate_events + quarantined_events`.
+Reconciliation per cluster, topic and window: `input_events = valid_events + duplicate_events + quarantined_events`.
+
+Out-of-order and late events are measured per fixture stream. The test runs before DD-18 reused fixture IDs
+such as `fixture-0001` across runs, so on those runs a new run's first events count as out of order against the
+previous run. Read these two metrics on runs with unique fixture IDs.
 
 ### `gold.kafka_partition_progress`
 
-Latest consumed position per topic and partition, for feed-health dashboards (DD-13). View over Bronze.
+Latest consumed position per cluster, topic and partition, for feed-health dashboards (DD-13). Materialized view
+over Bronze. Implementation: [`../src/pipelines/gold/feed_health.py`](../src/pipelines/gold/feed_health.py).
 
 | Column | Type | Definition |
 |---|---|---|
+| `kafka_cluster` | STRING | Kafka cluster (`aiven`; NULL = Confluent Cloud, Phase 3) (DD-17). |
 | `kafka_topic` | STRING | Topic. |
 | `kafka_partition` | INT | Partition. |
 | `latest_offset` | BIGINT | Highest offset ingested. |

@@ -41,7 +41,7 @@ per layer:
 | **Silver** | `silver.livegame_events`, `silver.liveodds_events` | Typed, contract-validated, deduplicated events. Valid rows only. |
 | | `silver.sports_events_quarantine` | Every invalid record with its reason codes: never silently dropped |
 | **Gold** | `gold.live_fixture_current`, `gold.live_odds_current` | One current row per fixture / selection; immune to duplicates and out-of-order delivery |
-| | `gold.live_fixture_history` | Append-only fixture history for audit and replay |
+| | `gold.live_fixture_history` | Fixture state history as SCD type 2, for audit and replay |
 | | `gold.bookmaker_live_metrics` | 5-minute trading KPIs by sport and competition |
 | | `gold.pipeline_quality_metrics`, `gold.kafka_partition_progress` | Feed health: volume, validity, duplicates, lateness, latency, consumed offsets |
 
@@ -50,7 +50,7 @@ Design rationale: [`docs/design-decisions.md`](docs/design-decisions.md).
 
 ## Key engineering concerns
 
-- **Ordering:** the Kafka key is `fixture_id`, so all events for a match land in the same partition in order. Gold current state is sequenced by `producer_sequence → provider_event_time → Kafka offset`, so late or duplicate events can never move it backwards.
+- **Ordering:** the Kafka key is `fixture_id`, so all events for a match land in the same partition in order. Gold current state (AUTO CDC, SCD type 1) is sequenced by `producer_sequence → provider_event_time → Kafka offset`, so late or duplicate events can never move it backwards. The same sequence places every version of the fixture history (SCD type 2) in order.
 - **Data contracts:** versioned JSON Schemas (`schema_version`) mirrored as Spark `StructType`s and enforced by named Silver rules, with a dedicated quarantine table.
 - **Replayability:** immutable Bronze, Kafka retention and checkpoints managed together.
 - **Lineage:** every Gold row can be traced back to its Kafka cluster, topic, partition, offset and event ID.
@@ -140,12 +140,13 @@ processes what is new in its source, then stops. A Job runs the layers in order.
 |---|---|---|
 | **Bronze ingest** (`sports_odds_bronze_ingest_<target>`) | Kafka → `bronze.sports_events` | Raw data keeps landing even when later layers are broken; Kafka keeps only 7 days |
 | **Silver transform** (`sports_odds_silver_transform_<target>`) | Bronze → Silver | Keeps processing what Bronze already holds even when Kafka is unreachable |
-| **Gold transform** (`sports_odds_gold_transform_<target>`, next phase) | Silver → Gold | Small, Gold-only code; its own run status and history |
+| **Gold transform** (`sports_odds_gold_transform_<target>`) | Silver → Gold | Small, Gold-only code; its own run status and history |
 
 The **medallion Job** (`sports_odds_medallion_<target>`, [`resources/sports_odds.job.yml`](resources/sports_odds.job.yml))
-runs `bronze_ingest → silver_transform`, with Gold and data-quality tasks added in their phases. It has one run
-at a time, retries and timeouts per task, failure e-mails to the deploying user, and a paused hourly schedule.
+runs `bronze_ingest → silver_transform → gold_transform`, with a data-quality task added in its phase. It has one
+run at a time, retries and timeouts per task, failure e-mails to the deploying user, and a paused hourly schedule.
 Silver runs even if Bronze ingest fails (`run_if: ALL_DONE`), so an unreachable Kafka never blocks the rest.
+Gold runs only after a successful Silver update, so it never builds on a failed one.
 Inside each pipeline, Lakeflow orders the tables itself; the Job orders only the pipelines.
 
 **One-time setup**
@@ -179,18 +180,21 @@ databricks bundle deploy   -t dev --profile <profile>   # schemas, pipelines and
 databricks bundle run sports_odds_medallion -t dev --profile <profile>   # Job: all layers, in order
 databricks bundle run sports_odds_pipeline  -t dev --profile <profile>   # Bronze ingest only: Kafka  -> Bronze
 databricks bundle run sports_odds_silver    -t dev --profile <profile>   # Silver only:        Bronze -> Silver
+databricks bundle run sports_odds_gold      -t dev --profile <profile>   # Gold only:          Silver -> Gold
+# Rebuild one Gold table from Silver (e.g. after changing its rules); the other tables run a normal update:
+databricks bundle run sports_odds_gold      -t dev --profile <profile> --full-refresh table:live_fixture_history
 ```
 
 | Target | Catalog | Pipelines and Job | Notes |
 |---|---|---|---|
-| `dev` (default) | `sports_odds_dev` | `sports_odds_bronze_ingest_dev`, `sports_odds_silver_transform_dev`, `sports_odds_medallion_dev` | Development pipeline settings, schedules paused |
-| `prod` | `sports_odds_prod` | `sports_odds_bronze_ingest_prod`, `sports_odds_silver_transform_prod`, `sports_odds_medallion_prod` | Production mode |
+| `dev` (default) | `sports_odds_dev` | `sports_odds_bronze_ingest_dev`, `sports_odds_silver_transform_dev`, `sports_odds_gold_transform_dev`, `sports_odds_medallion_dev` | Development pipeline settings, schedules paused |
+| `prod` | `sports_odds_prod` | `sports_odds_bronze_ingest_prod`, `sports_odds_silver_transform_prod`, `sports_odds_gold_transform_prod`, `sports_odds_medallion_prod` | Production mode |
 
 Both targets use the same schema and table names, so `sports_odds_dev.bronze.sports_events` and
 `sports_odds_prod.bronze.sports_events` have the same structure. Each pipeline publishes its event log to `ops`:
-`ops.pipeline_event_log` (Bronze ingest: Kafka progress, Bronze checks) and `ops.silver_event_log`
-(Silver checks). The Bronze ingest pipeline has `prevent_destroy`: deleting it would drop Bronze, the only
-durable copy of the Kafka data. Its bundle resource key is still `sports_odds_pipeline`, because renaming a key
+`ops.pipeline_event_log` (Bronze ingest: Kafka progress, Bronze checks), `ops.silver_event_log`
+(Silver checks) and `ops.gold_event_log` (Gold). The Bronze ingest pipeline has `prevent_destroy`: deleting it
+would drop Bronze, the only durable copy of the Kafka data. Its bundle resource key is still `sports_odds_pipeline`, because renaming a key
 would re-create the pipeline.
 
 **Bronze** (`bronze.sports_events`, [`src/pipelines/bronze/bronze.py`](src/pipelines/bronze/bronze.py)) reads both topics
@@ -211,6 +215,19 @@ table:
 The payload `StructType`s and the 12 rules live in [`src/lakehouse/`](src/lakehouse/) and are
 unit-tested against the JSON Schemas. A record that breaks a rule is never dropped and never fails the stream.
 
+**Gold** ([`src/pipelines/gold/`](src/pipelines/gold/)) serves the matches and the feed health:
+- `live_fixture_current` and `live_odds_current` ([`current_state.py`](src/pipelines/gold/current_state.py)):
+  AUTO CDC flows, SCD type 1. A row changes only for an event with a higher sequence (DD-07).
+- `live_fixture_history` ([`history.py`](src/pipelines/gold/history.py)): AUTO CDC, SCD type 2. A new version
+  starts only when the match state changes (status, period, score); the clock updates the open version in place.
+- `bookmaker_live_metrics` ([`bookmaker_metrics.py`](src/pipelines/gold/bookmaker_metrics.py)): a materialized
+  view of 5-minute trading KPIs, with sport and competition from `live_fixture_current` (DD-10).
+- `pipeline_quality_metrics` and `kafka_partition_progress` ([`feed_health.py`](src/pipelines/gold/feed_health.py)):
+  materialized views over Bronze, Silver and quarantine, per Kafka cluster. Every window reconciles:
+  input = valid + duplicates + quarantined.
+
+The match tables cover fixtures with unique IDs (`fx-…`, DD-18). The feed-health views cover every Bronze record.
+
 ## Roadmap
 
 - [x] Architecture, data contracts and Bronze/Silver/Gold table design
@@ -225,7 +242,8 @@ unit-tested against the JSON Schemas. A record that breaks a rule is never dropp
   7 quarantined + 7 duplicates; Aiven 511 = 499 + 6 + 6)
 - [x] Kafka provider moved from Confluent Cloud to Aiven without losing or re-reading Bronze data (DD-17)
 - [x] Medallion Job: one pipeline per layer, retries, Silver runs even when Kafka ingest fails
-- [ ] Gold current state, history and metrics
+- [x] Gold current state (SCD 1), fixture history (SCD 2) and metrics (verified: no current row behind its
+  highest-sequence event; history without gaps; every feed-health window reconciles)
 - [ ] Orchestrated job with data-quality checks
 - [ ] Databricks SQL dashboards (fixture board, odds monitor, feed health)
 - [ ] Python reference settlement service (stretch)
@@ -242,7 +260,7 @@ Folders are added as each roadmap item is completed:
 ├── infra/           # local Kafka (Docker Compose)
 ├── tools/           # operational utilities (connectivity check)
 ├── notebooks/       # Databricks notebooks
-├── src/pipelines/   # Lakeflow pipeline source, one folder per layer: bronze/bronze.py, silver/silver.py
+├── src/pipelines/   # Lakeflow pipeline source, one folder per layer: bronze/, silver/, gold/
 ├── src/lakehouse/   # event schemas (StructType) and validation rules used by the pipelines (unit-tested)
 ├── resources/       # Asset Bundle resources: schemas, one pipeline per layer, the medallion Job
 ├── tests/           # unit and contract tests (pytest)

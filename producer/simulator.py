@@ -94,7 +94,22 @@ class FixtureState:
     full_time_sent: bool = False
 
 
-def create_fixtures(fixture_count: int, start_time: datetime, rng: Random) -> list[FixtureState]:
+def fixture_prefix_for(start_time: datetime) -> str:
+    """Prefix that makes fixture IDs unique per producer run: built from the run's start time.
+
+    A real provider never reuses a fixture ID. Without a per-run prefix, every run would create
+    'fixture-0001' again, and Gold would mix different matches into one current-state row (DD-18).
+    """
+    # Example: fixture_prefix_for(datetime(2026, 12, 26, 14, 30, 0, tzinfo=timezone.utc)) returns "fx-20261226T143000"
+    return "fx-" + start_time.strftime("%Y%m%dT%H%M%S")
+
+
+def create_fixtures(
+    fixture_count: int,
+    start_time: datetime,
+    rng: Random,
+    fixture_prefix: str = "fixture",
+) -> list[FixtureState]:
     """Create the matches to simulate, each with two teams and random team strengths."""
     fixtures = []
     for number in range(1, fixture_count + 1):
@@ -103,7 +118,8 @@ def create_fixtures(fixture_count: int, start_time: datetime, rng: Random) -> li
         away_index = (2 * (number - 1) + 1) % len(TEAM_NAMES)
 
         fixture = FixtureState(
-            fixture_id=f"fixture-{number:04d}",
+            # e.g. "fx-20261226T143000-0001" (the CLI's default prefix) or "fixture-0001" (this function's default)
+            fixture_id=f"{fixture_prefix}-{number:04d}",
             home_team=TEAM_NAMES[home_index],
             away_team=TEAM_NAMES[away_index],
             home_strength=rng.uniform(0.35, 0.55),
@@ -282,13 +298,14 @@ def simulate_matches(
     rng: Random,
     livegame_topic: str,
     liveodds_topic: str,
+    fixture_prefix: str = "fixture",
 ) -> list[OutgoingRecord]:
     """Simulate all matches and return every event in the order it would be produced.
 
     Every fixture gets BOTH event types on every step. The Kafka key is always
     the fixture_id, so all events of one match go to the same partition in order.
     """
-    fixtures = create_fixtures(fixture_count, start_time, rng)
+    fixtures = create_fixtures(fixture_count, start_time, rng, fixture_prefix)
     records = []
 
     for step in range(steps):

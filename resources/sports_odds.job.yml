@@ -1,6 +1,6 @@
 # Medallion Job: runs the layer pipelines in order (DD-16).
 #
-#   bronze_ingest  ->  silver_transform  (->  gold_transform  ->  dq_checks, added in their own phases)
+#   bronze_ingest  ->  silver_transform  ->  gold_transform  (->  dq_checks, added in its own phase)
 #
 # Inside each pipeline, Lakeflow orders the tables itself; this Job only orders the pipelines.
 #
@@ -44,6 +44,18 @@ resources:
           run_if: ALL_DONE
           pipeline_task:
             pipeline_id: ${resources.pipelines.sports_odds_silver.id}
+            full_refresh: false
+          max_retries: 2
+          min_retry_interval_millis: 60000
+          retry_on_timeout: true
+          timeout_seconds: 1800
+
+        - task_key: gold_transform
+          depends_on:
+            - task_key: silver_transform
+          # Default run_if (ALL_SUCCESS): Gold never builds on a failed Silver update.
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.sports_odds_gold.id}
             full_refresh: false
           max_retries: 2
           min_retry_interval_millis: 60000

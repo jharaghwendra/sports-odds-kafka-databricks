@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+from random import Random
 
 from producer.simulator import (
     EVENTS_PER_FIXTURE_STEP,
@@ -11,8 +12,37 @@ from producer.simulator import (
     MIN_PRICE,
     SELECTIONS,
     STEPS_PER_MATCH,
+    fixture_prefix_for,
+    simulate_matches,
 )
-from tests.helpers import LIVEGAME_TOPIC, LIVEODDS_TOPIC, make_records, records_for_fixture
+from tests.helpers import LIVEGAME_TOPIC, LIVEODDS_TOPIC, START_TIME, make_records, records_for_fixture
+
+# ---------- fixture IDs (DD-18) ----------
+
+
+def test_fixture_prefix_is_built_from_the_start_time():
+    start_time = datetime(2026, 12, 26, 14, 30, 0, tzinfo=timezone.utc)
+    assert fixture_prefix_for(start_time) == "fx-20261226T143000"
+
+
+def test_fixture_prefix_is_used_in_every_id_of_the_fixture():
+    records = simulate_matches(
+        fixture_count=1,
+        steps=1,
+        start_time=START_TIME,
+        rng=Random(42),
+        livegame_topic=LIVEGAME_TOPIC,
+        liveodds_topic=LIVEODDS_TOPIC,
+        fixture_prefix="fx-test",
+    )
+
+    for record in records:
+        assert record.key == "fx-test-0001"
+        assert record.payload["fixture_id"] == "fx-test-0001"
+
+        if record.payload["event_type"] == "liveodds":
+            assert record.payload["market_id"].startswith("fx-test-0001-")
+            assert record.payload["selection_id"].startswith("fx-test-0001-")
 
 
 def test_record_count_is_fixtures_times_steps_times_four():
