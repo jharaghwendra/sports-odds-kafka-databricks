@@ -186,7 +186,7 @@ Inside each pipeline, Lakeflow orders the tables itself; the Job orders only the
 
 ```powershell
 databricks bundle validate -t dev --profile <profile>
-databricks bundle deploy   -t dev --profile <profile>   # schemas, pipelines and the medallion Job
+databricks bundle deploy   -t dev --profile <profile>   # schemas, pipelines, the medallion Job and the dashboard
 databricks bundle run sports_odds_medallion -t dev --profile <profile>   # Job: all layers + DQ checks
 # Test the failure alert: adds one check that always fails (red run, failure e-mail)
 databricks bundle run sports_odds_medallion -t dev --profile <profile> --params dq_force_failure=true
@@ -240,6 +240,26 @@ unit-tested against the JSON Schemas. A record that breaks a rule is never dropp
 
 The match tables cover fixtures with unique IDs (`fx-…`, DD-18). The feed-health views cover every Bronze record.
 
+## Dashboard
+
+**Sports Odds Live** is an AI/BI dashboard deployed by the bundle
+([`src/dashboards/sports_odds_dashboard.lvdash.json`](src/dashboards/sports_odds_dashboard.lvdash.json), DD-20).
+It runs on the serverless SQL warehouse:
+
+| Page | Shows | Reads |
+|---|---|---|
+| **Fixture board** | Fixtures, live / finished, goals; every match now; state history and score progression of a selected match | `live_fixture_current`, `live_fixture_history` |
+| **Odds monitor** | Current home / draw / away prices with the bookmaker margin; active vs suspended selections and odds updates per 5 minutes | `live_odds_current`, `bookmaker_live_metrics` |
+| **Feed health** | Per Kafka cluster: records in, valid, quarantined, duplicates; records per window; latency p95; partition completeness | `pipeline_quality_metrics`, `kafka_partition_progress` |
+| **Data quality** | Every check of the latest Job run; passed / failed checks per run | `ops.dq_check_results` |
+
+The dataset SQL names `schema.table` only, and the bundle sets the catalog per target (`dataset_catalog`), so the
+same file serves dev and prod. To change the dashboard, edit it in the UI, then pull the change into the repo:
+
+```powershell
+databricks bundle generate dashboard --resource sports_odds_dashboard --force -t dev --profile <profile>
+```
+
 ## Roadmap
 
 - [x] Architecture, data contracts and Bronze/Silver/Gold table design
@@ -258,7 +278,7 @@ The match tables cover fixtures with unique IDs (`fx-…`, DD-18). The feed-heal
   highest-sequence event; history without gaps; every feed-health window reconciles)
 - [x] Orchestrated job with data-quality checks (9 SQL checks every run, results in `ops.dq_check_results`,
   failure alert tested with `dq_force_failure`)
-- [ ] Databricks SQL dashboards (fixture board, odds monitor, feed health)
+- [x] AI/BI dashboard as code: fixture board, odds monitor, feed health and data quality (DD-20)
 - [ ] Python reference settlement service (stretch)
 
 ## Repository structure
@@ -276,7 +296,8 @@ Folders are added as each roadmap item is completed:
 ├── src/pipelines/   # Lakeflow pipeline source, one folder per layer: bronze/, silver/, gold/
 ├── src/lakehouse/   # event schemas (StructType) and validation rules used by the pipelines (unit-tested)
 ├── src/dq/          # data-quality checks run by the medallion Job (SQL task)
-├── resources/       # Asset Bundle resources: schemas, one pipeline per layer, the medallion Job
+├── src/dashboards/  # AI/BI dashboard definition (.lvdash.json), deployed by the bundle
+├── resources/       # Asset Bundle resources: schemas, one pipeline per layer, the medallion Job, the dashboard
 ├── tests/           # unit and contract tests (pytest)
 └── databricks.yml   # Asset Bundle configuration (dev / prod targets)
 ```

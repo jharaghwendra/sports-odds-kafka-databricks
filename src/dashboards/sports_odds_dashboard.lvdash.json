@@ -1,0 +1,2164 @@
+{
+  "datasets": [
+    {
+      "catalog": "sports_odds_dev",
+      "displayName": "fixture_board",
+      "name": "18b77686",
+      "queryLines": [
+        "-- one row per match, now\r\n",
+        "SELECT\r\n",
+        "  fixture_id,\r\n",
+        "  home_team || ' vs ' || away_team                AS match,\r\n",
+        "  competition,\r\n",
+        "  status,\r\n",
+        "  period,\r\n",
+        "  clock_seconds DIV 60                            AS minute,\r\n",
+        "  home_score,\r\n",
+        "  away_score,\r\n",
+        "  CAST(home_score AS STRING) || ' - ' || CAST(away_score AS STRING) AS score,\r\n",
+        "  last_event_time,\r\n",
+        "  updated_at\r\n",
+        "FROM gold.live_fixture_current"
+      ],
+      "schema": "default"
+    },
+    {
+      "catalog": "sports_odds_dev",
+      "displayName": "fixture_summary",
+      "name": "6f71d280",
+      "queryLines": [
+        "-- counters for page 1\r\n",
+        "SELECT\r\n",
+        "  COUNT(*)                                        AS fixtures,\r\n",
+        "  COUNT_IF(status = 'live')                       AS live_fixtures,\r\n",
+        "  COUNT_IF(status = 'finished')                   AS finished_fixtures,\r\n",
+        "  SUM(home_score + away_score)                    AS goals\r\n",
+        "FROM gold.live_fixture_current"
+      ],
+      "schema": "default"
+    },
+    {
+      "catalog": "sports_odds_dev",
+      "displayName": "fixture_history",
+      "name": "a7b8f172",
+      "queryLines": [
+        "-- every state version of every match (SCD 2)\r\n",
+        "SELECT\r\n",
+        "  h.fixture_id,\r\n",
+        "  h.home_team || ' vs ' || h.away_team            AS match,\r\n",
+        "  h.__START_AT.producer_sequence                  AS from_sequence,\r\n",
+        "  h.__END_AT.producer_sequence                    AS to_sequence,\r\n",
+        "  h.__START_AT.last_event_time                    AS version_start_time,\r\n",
+        "  h.status,\r\n",
+        "  h.period,\r\n",
+        "  h.clock_seconds DIV 60                          AS last_minute,\r\n",
+        "  h.home_score,\r\n",
+        "  h.away_score,\r\n",
+        "  CAST(h.home_score AS STRING) || ' - ' || CAST(h.away_score AS STRING) AS score,\r\n",
+        "  CASE WHEN h.__END_AT IS NULL THEN 'current' ELSE 'closed' END AS version_state\r\n",
+        "FROM gold.live_fixture_history AS h"
+      ],
+      "schema": "default"
+    },
+    {
+      "catalog": "sports_odds_dev",
+      "displayName": "odds_board",
+      "name": "57ef8711",
+      "queryLines": [
+        "-- current home / draw / away price per match\r\n",
+        "WITH prices AS (\r\n",
+        "  SELECT\r\n",
+        "    o.fixture_id,\r\n",
+        "    f.home_team || ' vs ' || f.away_team                              AS match,\r\n",
+        "    MAX(CASE WHEN o.selection_name = 'home' THEN o.decimal_price END) AS home_price,\r\n",
+        "    MAX(CASE WHEN o.selection_name = 'draw' THEN o.decimal_price END) AS draw_price,\r\n",
+        "    MAX(CASE WHEN o.selection_name = 'away' THEN o.decimal_price END) AS away_price,\r\n",
+        "    CASE WHEN BOOL_OR(o.is_active) THEN 'open' ELSE 'suspended' END   AS market_state,\r\n",
+        "    MAX(o.suspension_reason)                                          AS suspension_reason,\r\n",
+        "    MAX(o.last_event_time)                                            AS last_price_time\r\n",
+        "  FROM gold.live_odds_current AS o\r\n",
+        "  LEFT JOIN gold.live_fixture_current AS f\r\n",
+        "    ON o.fixture_id = f.fixture_id\r\n",
+        "  GROUP BY o.fixture_id, f.home_team, f.away_team\r\n",
+        ")\r\n",
+        "SELECT\r\n",
+        "  *,\r\n",
+        "  -- Bookmaker margin (overround): sum of implied probabilities above 100 %. The simulator targets about 5 %.\r\n",
+        "  ROUND((1 / home_price + 1 / draw_price + 1 / away_price - 1) * 100, 2) AS margin_pct\r\n",
+        "FROM prices"
+      ],
+      "schema": "default"
+    },
+    {
+      "catalog": "sports_odds_dev",
+      "displayName": "odds_summary",
+      "name": "2b41524c",
+      "queryLines": [
+        "-- counters for page 2\r\n",
+        "SELECT\r\n",
+        "  COUNT(*)                                        AS selections,\r\n",
+        "  COUNT_IF(is_active)                             AS active_selections,\r\n",
+        "  COUNT_IF(NOT is_active)                         AS suspended_selections,\r\n",
+        "  MAX(last_event_time)                            AS last_price_time\r\n",
+        "FROM gold.live_odds_current"
+      ],
+      "schema": "default"
+    },
+    {
+      "catalog": "sports_odds_dev",
+      "displayName": "market_activity",
+      "name": "cd222dcd",
+      "queryLines": [
+        "-- 5-minute trading KPIs\r\n",
+        "SELECT\r\n",
+        "  window_start,\r\n",
+        "  sport,\r\n",
+        "  competition,\r\n",
+        "  active_fixtures,\r\n",
+        "  active_markets,\r\n",
+        "  active_selections,\r\n",
+        "  suspended_selections,\r\n",
+        "  odds_updates\r\n",
+        "FROM gold.bookmaker_live_metrics"
+      ],
+      "schema": "default"
+    },
+    {
+      "catalog": "sports_odds_dev",
+      "displayName": "feed_quality",
+      "name": "474fd473",
+      "queryLines": [
+        "-- feed health per 5-minute window\r\n",
+        "SELECT\r\n",
+        "  window_start,\r\n",
+        "  COALESCE(kafka_cluster, 'confluent')            AS kafka_cluster,\r\n",
+        "  kafka_topic,\r\n",
+        "  input_events,\r\n",
+        "  valid_events,\r\n",
+        "  quarantined_events,\r\n",
+        "  duplicate_events,\r\n",
+        "  invalid_json_events,\r\n",
+        "  out_of_order_events,\r\n",
+        "  late_events,\r\n",
+        "  processing_latency_ms_avg / 1000                AS latency_avg_s,\r\n",
+        "  processing_latency_ms_p95 / 1000                AS latency_p95_s\r\n",
+        "FROM gold.pipeline_quality_metrics"
+      ],
+      "schema": "default"
+    },
+    {
+      "catalog": "sports_odds_dev",
+      "displayName": "partition_progress",
+      "name": "5253fc17",
+      "queryLines": [
+        "-- consumed position per Kafka partition\r\n",
+        "SELECT\r\n",
+        "  COALESCE(kafka_cluster, 'confluent')            AS kafka_cluster,\r\n",
+        "  kafka_topic,\r\n",
+        "  kafka_partition,\r\n",
+        "  latest_offset,\r\n",
+        "  records_ingested,\r\n",
+        "  CASE WHEN records_ingested = latest_offset + 1 THEN 'complete' ELSE 'GAP' END AS completeness,\r\n",
+        "  latest_kafka_timestamp,\r\n",
+        "  latest_ingested_at\r\n",
+        "FROM gold.kafka_partition_progress"
+      ],
+      "schema": "default"
+    },
+    {
+      "catalog": "sports_odds_dev",
+      "displayName": "dq_latest_run",
+      "name": "3acd6b84",
+      "queryLines": [
+        "-- result of every check in the most recent Job run\r\n",
+        "WITH latest_run AS (\r\n",
+        "  SELECT run_id\r\n",
+        "  FROM ops.dq_check_results\r\n",
+        "  ORDER BY checked_at DESC\r\n",
+        "  LIMIT 1\r\n",
+        ")\r\n",
+        "SELECT\r\n",
+        "  r.run_id,\r\n",
+        "  r.check_name,\r\n",
+        "  r.layer,\r\n",
+        "  r.failing_rows,\r\n",
+        "  CASE WHEN r.passed THEN 'passed' ELSE 'FAILED' END AS result,\r\n",
+        "  r.checked_at\r\n",
+        "FROM ops.dq_check_results AS r\r\n",
+        "JOIN latest_run AS l\r\n",
+        "  ON r.run_id = l.run_id"
+      ],
+      "schema": "default"
+    },
+    {
+      "catalog": "sports_odds_dev",
+      "displayName": "dq_history",
+      "name": "3c4fc9e2",
+      "queryLines": [
+        "-- passed / failed checks per Job run\r\n",
+        "SELECT\r\n",
+        "  run_id,\r\n",
+        "  MIN(checked_at)                                 AS run_checked_at,\r\n",
+        "  COUNT_IF(passed)                                AS passed_checks,\r\n",
+        "  COUNT_IF(NOT passed)                            AS failed_checks\r\n",
+        "FROM ops.dq_check_results\r\n",
+        "GROUP BY run_id"
+      ],
+      "schema": "default"
+    }
+  ],
+  "pages": [
+    {
+      "displayName": "Fixture board",
+      "layout": [
+        {
+          "position": {
+            "height": 2,
+            "width": 12,
+            "x": 0,
+            "y": 0
+          },
+          "widget": {
+            "name": "efb26fe4",
+            "spec": {
+              "encodings": {
+                "text": {
+                  "fields": [],
+                  "lines": [
+                    "# Fixture board\n",
+                    "Live state of every match from the gold feed (AUTO CDC, SCD 1). Select a match to inspect its state history and score progression (SCD 2)."
+                  ]
+                }
+              },
+              "version": 1,
+              "widgetType": "text"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#18314E",
+                "light": "#DCEBFC"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 2,
+            "width": 3,
+            "x": 0,
+            "y": 2
+          },
+          "widget": {
+            "name": "fixtures",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "6f71d280",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "SUM(`fixtures`)",
+                      "name": "sum(fixtures)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(fixtures)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Fixtures"
+                }
+              },
+              "version": 2,
+              "widgetType": "counter"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#1C3B5A",
+                "light": "#D7E7FB"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 2,
+            "width": 3,
+            "x": 3,
+            "y": 2
+          },
+          "widget": {
+            "name": "c90064a6",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "6f71d280",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "SUM(`live_fixtures`)",
+                      "name": "sum(live_fixtures)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(live_fixtures)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Live now"
+                }
+              },
+              "version": 2,
+              "widgetType": "counter"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#1E4226",
+                "light": "#D9F0DC"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 2,
+            "width": 3,
+            "x": 6,
+            "y": 2
+          },
+          "widget": {
+            "name": "ba7c38dc",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "6f71d280",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "SUM(`finished_fixtures`)",
+                      "name": "sum(finished_fixtures)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(finished_fixtures)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Finished"
+                }
+              },
+              "version": 2,
+              "widgetType": "counter"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#4A3416",
+                "light": "#FDEBD7"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 2,
+            "width": 3,
+            "x": 9,
+            "y": 2
+          },
+          "widget": {
+            "name": "c565f439",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "6f71d280",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "SUM(`goals`)",
+                      "name": "sum(goals)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(goals)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Goals"
+                }
+              },
+              "version": 2,
+              "widgetType": "counter"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#4A2330",
+                "light": "#FBDDE3"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 6,
+            "width": 6,
+            "x": 0,
+            "y": 4
+          },
+          "widget": {
+            "name": "matches-now",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "18b77686",
+                  "disaggregated": true,
+                  "fields": [
+                    {
+                      "expression": "`fixture_id`",
+                      "name": "fixture_id"
+                    },
+                    {
+                      "expression": "`match`",
+                      "name": "match"
+                    },
+                    {
+                      "expression": "`score`",
+                      "name": "score"
+                    },
+                    {
+                      "expression": "`status`",
+                      "name": "status"
+                    },
+                    {
+                      "expression": "`period`",
+                      "name": "period"
+                    },
+                    {
+                      "expression": "`minute`",
+                      "name": "minute"
+                    },
+                    {
+                      "expression": "`last_event_time`",
+                      "name": "last_event_time"
+                    }
+                  ],
+                  "orders": [
+                    {
+                      "direction": "DESC",
+                      "expression": "`fixture_id`"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "fixture_id"
+                  },
+                  {
+                    "fieldName": "match"
+                  },
+                  {
+                    "fieldName": "score"
+                  },
+                  {
+                    "fieldName": "status"
+                  },
+                  {
+                    "fieldName": "period"
+                  },
+                  {
+                    "fieldName": "minute"
+                  },
+                  {
+                    "fieldName": "last_event_time"
+                  }
+                ],
+                "rowOrder": [
+                  {
+                    "by": "column-reversed",
+                    "field": {
+                      "index": 0
+                    }
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Matches now"
+                }
+              },
+              "version": 2,
+              "widgetType": "table"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#1F272D",
+                "light": "#FCFCFD"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 1,
+            "width": 6,
+            "x": 6,
+            "y": 4
+          },
+          "widget": {
+            "name": "match1",
+            "queries": [
+              {
+                "name": "dashboards/01f201c527f11d519325b79ebeb0f99d/datasets/01f201c5ad6e11fe910b8c4d669d0307_fixture_id",
+                "query": {
+                  "datasetName": "a7b8f172",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "`fixture_id`",
+                      "name": "fixture_id"
+                    },
+                    {
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)",
+                      "name": "fixture_id_associativity"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "disallowAll": true,
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "fixture_id",
+                    "queryName": "dashboards/01f201c527f11d519325b79ebeb0f99d/datasets/01f201c5ad6e11fe910b8c4d669d0307_fixture_id"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Match"
+                }
+              },
+              "selection": {
+                "defaultSelection": {
+                  "values": {
+                    "dataType": "STRING",
+                    "values": [
+                      {
+                        "value": "fx-20261226T132025-0002"
+                      }
+                    ]
+                  }
+                }
+              },
+              "version": 2,
+              "widgetType": "filter-single-select"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#1B3350",
+                "light": "#E1EAF9"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 5,
+            "width": 6,
+            "x": 6,
+            "y": 5
+          },
+          "widget": {
+            "name": "state-history",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "a7b8f172",
+                  "disaggregated": true,
+                  "fields": [
+                    {
+                      "expression": "`match`",
+                      "name": "match"
+                    },
+                    {
+                      "expression": "`from_sequence`",
+                      "name": "from_sequence"
+                    },
+                    {
+                      "expression": "`to_sequence`",
+                      "name": "to_sequence"
+                    },
+                    {
+                      "expression": "`status`",
+                      "name": "status"
+                    },
+                    {
+                      "expression": "`period`",
+                      "name": "period"
+                    },
+                    {
+                      "expression": "`last_minute`",
+                      "name": "last_minute"
+                    },
+                    {
+                      "expression": "`score`",
+                      "name": "score"
+                    },
+                    {
+                      "expression": "`version_state`",
+                      "name": "version_state"
+                    }
+                  ],
+                  "orders": [
+                    {
+                      "direction": "ASC",
+                      "expression": "`from_sequence`"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "match"
+                  },
+                  {
+                    "fieldName": "from_sequence"
+                  },
+                  {
+                    "fieldName": "to_sequence"
+                  },
+                  {
+                    "fieldName": "status"
+                  },
+                  {
+                    "fieldName": "period"
+                  },
+                  {
+                    "fieldName": "last_minute"
+                  },
+                  {
+                    "fieldName": "score"
+                  },
+                  {
+                    "fieldName": "version_state"
+                  }
+                ],
+                "rowOrder": [
+                  {
+                    "by": "column",
+                    "field": {
+                      "index": 1
+                    }
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "State history"
+                }
+              },
+              "version": 2,
+              "widgetType": "table"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#1F272D",
+                "light": "#FCFCFD"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 6,
+            "width": 12,
+            "x": 0,
+            "y": 10
+          },
+          "widget": {
+            "name": "score-progression",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "a7b8f172",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "`from_sequence`",
+                      "name": "from_sequence"
+                    },
+                    {
+                      "expression": "SUM(`home_score`)",
+                      "name": "sum(home_score)"
+                    },
+                    {
+                      "expression": "SUM(`away_score`)",
+                      "name": "sum(away_score)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "from_sequence",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "y": {
+                  "fields": [
+                    {
+                      "fieldName": "sum(home_score)"
+                    },
+                    {
+                      "fieldName": "sum(away_score)"
+                    }
+                  ],
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Score progression"
+                }
+              },
+              "version": 3,
+              "widgetType": "line"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#1F272D",
+                "light": "#FCFCFD"
+              }
+            }
+          }
+        }
+      ],
+      "layoutVersion": "GRID_V1",
+      "name": "423c18cb",
+      "pageType": "PAGE_TYPE_CANVAS"
+    },
+    {
+      "displayName": "Odds monitor",
+      "layout": [
+        {
+          "position": {
+            "height": 2,
+            "width": 12,
+            "x": 0,
+            "y": 0
+          },
+          "widget": {
+            "name": "c111a648",
+            "spec": {
+              "encodings": {
+                "text": {
+                  "fields": [],
+                  "lines": [
+                    "# Odds monitor\n",
+                    "Current match-result prices (home / draw / away) and 5-minute market activity."
+                  ]
+                }
+              },
+              "version": 1,
+              "widgetType": "text"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#18314E",
+                "light": "#DCEBFC"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 2,
+            "width": 4,
+            "x": 0,
+            "y": 2
+          },
+          "widget": {
+            "name": "selections",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "2b41524c",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "SUM(`selections`)",
+                      "name": "sum(selections)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(selections)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Selections"
+                }
+              },
+              "version": 2,
+              "widgetType": "counter"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#1C3B5A",
+                "light": "#D7E7FB"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 2,
+            "width": 4,
+            "x": 4,
+            "y": 2
+          },
+          "widget": {
+            "name": "02c23e92",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "2b41524c",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "SUM(`active_selections`)",
+                      "name": "sum(active_selections)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(active_selections)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Active"
+                }
+              },
+              "version": 2,
+              "widgetType": "counter"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#1E4226",
+                "light": "#D9F0DC"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 2,
+            "width": 4,
+            "x": 8,
+            "y": 2
+          },
+          "widget": {
+            "name": "05e6ca38",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "2b41524c",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "SUM(`suspended_selections`)",
+                      "name": "sum(suspended_selections)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(suspended_selections)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Suspended"
+                }
+              },
+              "version": 2,
+              "widgetType": "counter"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#4A2330",
+                "light": "#FBDDE3"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 6,
+            "width": 6,
+            "x": 0,
+            "y": 4
+          },
+          "widget": {
+            "name": "current-prices",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "57ef8711",
+                  "disaggregated": true,
+                  "fields": [
+                    {
+                      "expression": "`fixture_id`",
+                      "name": "fixture_id"
+                    },
+                    {
+                      "expression": "`match`",
+                      "name": "match"
+                    },
+                    {
+                      "expression": "`home_price`",
+                      "name": "home_price"
+                    },
+                    {
+                      "expression": "`draw_price`",
+                      "name": "draw_price"
+                    },
+                    {
+                      "expression": "`away_price`",
+                      "name": "away_price"
+                    },
+                    {
+                      "expression": "`margin_pct`",
+                      "name": "margin_pct"
+                    },
+                    {
+                      "expression": "`market_state`",
+                      "name": "market_state"
+                    },
+                    {
+                      "expression": "`suspension_reason`",
+                      "name": "suspension_reason"
+                    },
+                    {
+                      "expression": "`last_price_time`",
+                      "name": "last_price_time"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "fixture_id"
+                  },
+                  {
+                    "fieldName": "match"
+                  },
+                  {
+                    "fieldName": "home_price"
+                  },
+                  {
+                    "fieldName": "draw_price"
+                  },
+                  {
+                    "fieldName": "away_price"
+                  },
+                  {
+                    "fieldName": "margin_pct"
+                  },
+                  {
+                    "fieldName": "market_state"
+                  },
+                  {
+                    "fieldName": "suspension_reason"
+                  },
+                  {
+                    "fieldName": "last_price_time"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Current prices"
+                }
+              },
+              "version": 2,
+              "widgetType": "table"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#152430",
+                "light": "#FFFFFF"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 6,
+            "width": 6,
+            "x": 6,
+            "y": 4
+          },
+          "widget": {
+            "name": "market-activity-5-minutes",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "cd222dcd",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "`window_start`",
+                      "name": "window_start"
+                    },
+                    {
+                      "expression": "SUM(`active_selections`)",
+                      "name": "sum(active_selections)"
+                    },
+                    {
+                      "expression": "SUM(`suspended_selections`)",
+                      "name": "sum(suspended_selections)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "window_start",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fields": [
+                    {
+                      "fieldName": "sum(active_selections)"
+                    },
+                    {
+                      "fieldName": "sum(suspended_selections)"
+                    }
+                  ],
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Market activity per 5 minutes"
+                }
+              },
+              "version": 3,
+              "widgetType": "line"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#152430",
+                "light": "#FFFFFF"
+              }
+            },
+            "variables": []
+          }
+        },
+        {
+          "position": {
+            "height": 6,
+            "width": 12,
+            "x": 0,
+            "y": 10
+          },
+          "widget": {
+            "name": "odds-updates-per-5-minutes",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "cd222dcd",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "`window_start`",
+                      "name": "window_start"
+                    },
+                    {
+                      "expression": "SUM(`odds_updates`)",
+                      "name": "sum(odds_updates)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "window_start",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "sum(odds_updates)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Odds updates per 5 minutes"
+                }
+              },
+              "version": 3,
+              "widgetType": "bar"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#152430",
+                "light": "#FFFFFF"
+              }
+            },
+            "variables": []
+          }
+        }
+      ],
+      "layoutVersion": "GRID_V1",
+      "name": "593aa553",
+      "pageType": "PAGE_TYPE_CANVAS"
+    },
+    {
+      "displayName": "Feed health",
+      "layout": [
+        {
+          "position": {
+            "height": 2,
+            "width": 12,
+            "x": 0,
+            "y": 0
+          },
+          "widget": {
+            "name": "5393b185",
+            "spec": {
+              "encodings": {
+                "text": {
+                  "fields": [],
+                  "lines": [
+                    "# Feed health\n",
+                    "Every Kafka record, per cluster: input = valid + duplicates + quarantined in every window (DD-12)."
+                  ]
+                }
+              },
+              "version": 1,
+              "widgetType": "text"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#18314E",
+                "light": "#DCEBFC"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 1,
+            "width": 4,
+            "x": 0,
+            "y": 2
+          },
+          "widget": {
+            "name": "kafka-cluster",
+            "queries": [
+              {
+                "name": "dashboards/01f201c527f11d519325b79ebeb0f99d/datasets/01f201c6643e17d4bf5067274803aa26_kafka_cluster",
+                "query": {
+                  "datasetName": "474fd473",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "`kafka_cluster`",
+                      "name": "kafka_cluster"
+                    },
+                    {
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)",
+                      "name": "kafka_cluster_associativity"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "dashboards/01f201c527f11d519325b79ebeb0f99d/datasets/01f201c67a0718b6b199445697fb37f9_kafka_cluster",
+                "query": {
+                  "datasetName": "5253fc17",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "`kafka_cluster`",
+                      "name": "kafka_cluster"
+                    },
+                    {
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)",
+                      "name": "kafka_cluster_associativity"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "kafka_cluster",
+                    "queryName": "dashboards/01f201c527f11d519325b79ebeb0f99d/datasets/01f201c6643e17d4bf5067274803aa26_kafka_cluster"
+                  },
+                  {
+                    "fieldName": "kafka_cluster",
+                    "queryName": "dashboards/01f201c527f11d519325b79ebeb0f99d/datasets/01f201c67a0718b6b199445697fb37f9_kafka_cluster"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Kafka cluster"
+                }
+              },
+              "version": 2,
+              "widgetType": "filter-multi-select"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#1B3350",
+                "light": "#E1EAF9"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 2,
+            "width": 3,
+            "x": 0,
+            "y": 3
+          },
+          "widget": {
+            "name": "records-in",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "474fd473",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "SUM(`input_events`)",
+                      "name": "sum(input_events)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(input_events)",
+                  "format": {
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "places": 0,
+                      "type": "max"
+                    },
+                    "type": "number-plain"
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Records in"
+                }
+              },
+              "version": 2,
+              "widgetType": "counter"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#1C3B5A",
+                "light": "#D7E7FB"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 2,
+            "width": 3,
+            "x": 3,
+            "y": 3
+          },
+          "widget": {
+            "name": "e039ce51",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "474fd473",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "SUM(`valid_events`)",
+                      "name": "sum(valid_events)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(valid_events)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Valid"
+                }
+              },
+              "version": 2,
+              "widgetType": "counter"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#1E4226",
+                "light": "#D9F0DC"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 2,
+            "width": 3,
+            "x": 6,
+            "y": 3
+          },
+          "widget": {
+            "name": "4ea0956f",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "474fd473",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "SUM(`quarantined_events`)",
+                      "name": "sum(quarantined_events)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(quarantined_events)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Quarantined"
+                }
+              },
+              "version": 2,
+              "widgetType": "counter"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#4A2330",
+                "light": "#FBDDE3"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 2,
+            "width": 3,
+            "x": 9,
+            "y": 3
+          },
+          "widget": {
+            "name": "50b09e55",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "474fd473",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "SUM(`duplicate_events`)",
+                      "name": "sum(duplicate_events)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(duplicate_events)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Duplicates removed"
+                }
+              },
+              "version": 2,
+              "widgetType": "counter"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#4A3416",
+                "light": "#FDEBD7"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 6,
+            "width": 6,
+            "x": 0,
+            "y": 5
+          },
+          "widget": {
+            "name": "records-per-window",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "474fd473",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "`window_start`",
+                      "name": "window_start"
+                    },
+                    {
+                      "expression": "SUM(`valid_events`)",
+                      "name": "sum(valid_events)"
+                    },
+                    {
+                      "expression": "SUM(`quarantined_events`)",
+                      "name": "sum(quarantined_events)"
+                    },
+                    {
+                      "expression": "SUM(`duplicate_events`)",
+                      "name": "sum(duplicate_events)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "window_start",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fields": [
+                    {
+                      "fieldName": "sum(valid_events)"
+                    },
+                    {
+                      "fieldName": "sum(quarantined_events)"
+                    },
+                    {
+                      "fieldName": "sum(duplicate_events)"
+                    }
+                  ],
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Records per window"
+                }
+              },
+              "version": 3,
+              "widgetType": "bar"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#152430",
+                "light": "#FFFFFF"
+              }
+            },
+            "variables": []
+          }
+        },
+        {
+          "position": {
+            "height": 6,
+            "width": 6,
+            "x": 6,
+            "y": 5
+          },
+          "widget": {
+            "name": "latency-p95-seconds",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "474fd473",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "`kafka_cluster`",
+                      "name": "kafka_cluster"
+                    },
+                    {
+                      "expression": "`window_start`",
+                      "name": "window_start"
+                    },
+                    {
+                      "expression": "MAX(`latency_p95_s`)",
+                      "name": "max(latency_p95_s)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "color": {
+                  "fieldName": "kafka_cluster",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "x": {
+                  "fieldName": "window_start",
+                  "scale": {
+                    "type": "temporal"
+                  }
+                },
+                "y": {
+                  "fieldName": "max(latency_p95_s)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Latency p95 (seconds)"
+                }
+              },
+              "version": 3,
+              "widgetType": "line"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#152430",
+                "light": "#FFFFFF"
+              }
+            },
+            "variables": []
+          }
+        },
+        {
+          "position": {
+            "height": 6,
+            "width": 12,
+            "x": 0,
+            "y": 11
+          },
+          "widget": {
+            "name": "kafka-partitions",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "5253fc17",
+                  "disaggregated": true,
+                  "fields": [
+                    {
+                      "expression": "`kafka_cluster`",
+                      "name": "kafka_cluster"
+                    },
+                    {
+                      "expression": "`kafka_topic`",
+                      "name": "kafka_topic"
+                    },
+                    {
+                      "expression": "`kafka_partition`",
+                      "name": "kafka_partition"
+                    },
+                    {
+                      "expression": "`latest_offset`",
+                      "name": "latest_offset"
+                    },
+                    {
+                      "expression": "`records_ingested`",
+                      "name": "records_ingested"
+                    },
+                    {
+                      "expression": "`completeness`",
+                      "name": "completeness"
+                    },
+                    {
+                      "expression": "`latest_ingested_at`",
+                      "name": "latest_ingested_at"
+                    },
+                    {
+                      "expression": "`latest_kafka_timestamp`",
+                      "name": "latest_kafka_timestamp"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "kafka_cluster"
+                  },
+                  {
+                    "fieldName": "kafka_topic"
+                  },
+                  {
+                    "fieldName": "kafka_partition"
+                  },
+                  {
+                    "fieldName": "latest_offset"
+                  },
+                  {
+                    "fieldName": "records_ingested"
+                  },
+                  {
+                    "fieldName": "completeness"
+                  },
+                  {
+                    "fieldName": "latest_ingested_at"
+                  },
+                  {
+                    "fieldName": "latest_kafka_timestamp"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Kafka partitions"
+                }
+              },
+              "version": 2,
+              "widgetType": "table"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#152430",
+                "light": "#FFFFFF"
+              }
+            }
+          }
+        }
+      ],
+      "layoutVersion": "GRID_V1",
+      "name": "f94e1f12",
+      "pageType": "PAGE_TYPE_CANVAS"
+    },
+    {
+      "displayName": "Data quality",
+      "layout": [
+        {
+          "position": {
+            "height": 2,
+            "width": 12,
+            "x": 0,
+            "y": 0
+          },
+          "widget": {
+            "name": "bbc02179",
+            "spec": {
+              "encodings": {
+                "text": {
+                  "fields": [],
+                  "lines": [
+                    "# Data quality\n",
+                    "The dq\\_checks task of the medallion Job: 9 checks per run (DD-19)."
+                  ]
+                }
+              },
+              "version": 1,
+              "widgetType": "text"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#18314E",
+                "light": "#DCEBFC"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 6,
+            "width": 6,
+            "x": 0,
+            "y": 2
+          },
+          "widget": {
+            "name": "latest-run",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "3acd6b84",
+                  "disaggregated": true,
+                  "fields": [
+                    {
+                      "expression": "`check_name`",
+                      "name": "check_name"
+                    },
+                    {
+                      "expression": "`layer`",
+                      "name": "layer"
+                    },
+                    {
+                      "expression": "`failing_rows`",
+                      "name": "failing_rows"
+                    },
+                    {
+                      "expression": "`result`",
+                      "name": "result"
+                    },
+                    {
+                      "expression": "`checked_at`",
+                      "name": "checked_at"
+                    },
+                    {
+                      "expression": "`run_id`",
+                      "name": "run_id"
+                    }
+                  ],
+                  "orders": [
+                    {
+                      "direction": "ASC",
+                      "expression": "`result`"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "check_name"
+                  },
+                  {
+                    "fieldName": "layer"
+                  },
+                  {
+                    "fieldName": "failing_rows"
+                  },
+                  {
+                    "fieldName": "result"
+                  },
+                  {
+                    "fieldName": "checked_at"
+                  },
+                  {
+                    "fieldName": "run_id"
+                  }
+                ],
+                "rowOrder": [
+                  {
+                    "by": "column",
+                    "field": {
+                      "index": 3
+                    }
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Latest run"
+                }
+              },
+              "version": 2,
+              "widgetType": "table"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#152430",
+                "light": "#FFFFFF"
+              }
+            }
+          }
+        },
+        {
+          "position": {
+            "height": 6,
+            "width": 6,
+            "x": 6,
+            "y": 2
+          },
+          "widget": {
+            "name": "checks-per-run",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "3c4fc9e2",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "expression": "`run_checked_at`",
+                      "name": "run_checked_at"
+                    },
+                    {
+                      "expression": "SUM(`passed_checks`)",
+                      "name": "sum(passed_checks)"
+                    },
+                    {
+                      "expression": "SUM(`failed_checks`)",
+                      "name": "sum(failed_checks)"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "data": {
+                "queryName": "main_query"
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "run_checked_at",
+                  "scale": {
+                    "type": "categorical"
+                  }
+                },
+                "y": {
+                  "fields": [
+                    {
+                      "displayName": "Passed",
+                      "fieldName": "sum(passed_checks)"
+                    },
+                    {
+                      "displayName": "Failed",
+                      "fieldName": "sum(failed_checks)"
+                    }
+                  ],
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": {
+                  "fields": [],
+                  "value": "Checks per run"
+                }
+              },
+              "version": 3,
+              "widgetType": "bar"
+            },
+            "specExtensions": {
+              "widgetBackgroundColor": {
+                "dark": "#152430",
+                "light": "#FFFFFF"
+              }
+            },
+            "variables": []
+          }
+        }
+      ],
+      "layoutVersion": "GRID_V1",
+      "name": "650639f3",
+      "pageType": "PAGE_TYPE_CANVAS"
+    }
+  ],
+  "uiSettings": {
+    "applyModeEnabled": false,
+    "theme": {
+      "axisLineColor": {
+        "dark": "#2E4150",
+        "light": "#B8C4D4"
+      },
+      "canvasBackgroundColor": {
+        "dark": "#0C1820",
+        "light": "#E4EBF5"
+      },
+      "fontSettings": {
+        "base": {
+          "fontFamily": "Inter",
+          "fontSize": 13
+        },
+        "fieldTitle": {
+          "fontFamily": "Inter",
+          "fontWeight": 500
+        },
+        "fieldValue": {
+          "fontFamily": "Inter"
+        },
+        "widgetTitle": {
+          "fontFamily": "Inter",
+          "fontSize": 15,
+          "fontWeight": 600
+        }
+      },
+      "gridLineColor": {
+        "dark": "#24333E",
+        "light": "#D3DCE8"
+      },
+      "selectionColor": {
+        "dark": "#64B5F6",
+        "light": "#2196F3"
+      },
+      "visualizationColorMappings": [
+        {
+          "color": "#2196F3",
+          "value": "sum(home_score)"
+        },
+        {
+          "color": "#FF9800",
+          "value": "sum(away_score)"
+        },
+        {
+          "color": "#43A047",
+          "value": "sum(active_selections)"
+        },
+        {
+          "color": "#E91E63",
+          "value": "sum(suspended_selections)"
+        },
+        {
+          "color": "#43A047",
+          "value": "sum(valid_events)"
+        },
+        {
+          "color": "#E91E63",
+          "value": "sum(quarantined_events)"
+        },
+        {
+          "color": "#9C27B0",
+          "value": "sum(duplicate_events)"
+        },
+        {
+          "color": "#43A047",
+          "value": "sum(passed_checks)"
+        },
+        {
+          "color": "#E91E63",
+          "value": "sum(failed_checks)"
+        }
+      ],
+      "visualizationColors": [
+        "#2196F3",
+        "#43A047",
+        "#FF9800",
+        "#E91E63",
+        "#9C27B0"
+      ],
+      "widgetBackgroundColor": {
+        "dark": "#152430",
+        "light": "#FFFFFF"
+      },
+      "widgetBorderColor": {
+        "dark": "#152430",
+        "light": "#FFFFFF"
+      },
+      "widgetCornerRadius": 12,
+      "widgetHeaderAlignment": "LEFT",
+      "widgetMargin": 12,
+      "widgetPadding": 16,
+      "widgetShadow": 20
+    }
+  }
+}

@@ -76,7 +76,7 @@ resources:
             - task_key: gold_transform
           # Default run_if (ALL_SUCCESS): the checks judge a complete, successful run.
           sql_task:
-            warehouse_id: ${var.dq_warehouse_id}
+            warehouse_id: ${var.sql_warehouse_id}
             file:
               path: ../src/dq/dq_checks.sql
               source: WORKSPACE

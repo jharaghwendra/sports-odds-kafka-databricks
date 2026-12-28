@@ -24,6 +24,7 @@ from these decisions is in [`../schemas/bronze-silver-gold.md`](../schemas/bronz
 | [DD-17](#dd-17-kafka-provider-aiven) | Aiven Kafka (SASL/SCRAM + CA); one Bronze append flow per cluster; `kafka_cluster` lineage | Accepted |
 | [DD-18](#dd-18-unique-fixture-ids-and-gold-scope) | Fixture IDs unique per producer run; Gold covers only those fixtures | Accepted |
 | [DD-19](#dd-19-data-quality-checks-as-a-job-task) | Data-quality checks as a SQL task: record every result, fail the run, no retry | Accepted |
+| [DD-20](#dd-20-dashboard-as-code) | One AI/BI dashboard, built in the UI, imported and bound into the bundle | Accepted |
 
 ---
 
@@ -361,7 +362,7 @@ would only show up in a dashboard. Lakeflow expectations check single rows; most
 **Decision.**
 - A fourth Job task, `dq_checks`, after `gold_transform` (default `run_if: ALL_SUCCESS`, so it judges a
   complete, successful run). It is a **SQL task**: the file [`src/dq/dq_checks.sql`](../src/dq/dq_checks.sql) runs
-  on the workspace's serverless SQL warehouse, which the bundle finds by name (variable `dq_warehouse_id`).
+  on the workspace's serverless SQL warehouse, which the bundle finds by name (variable `sql_warehouse_id`).
 - Each check counts the rows that break one rule and writes a row to `ops.dq_check_results`. The last statement
   calls `raise_error` when any check of the run failed: the task fails, the run is red, and the Job's failure
   e-mail goes out. Results are written first, so a failed run still has its full record.
@@ -381,3 +382,38 @@ would only show up in a dashboard. Lakeflow expectations check single rows; most
 - The first check after a pause waits 1–2 minutes for the warehouse to start.
 - Verified on Databricks: a normal run passed all 9 checks; a run with `dq_force_failure = true` recorded
   the 9 passes plus the forced failure, and failed the task.
+
+## DD-20: Dashboard as code
+
+**Context.** The Gold tables need a front end for the trading desk and for the engineers who run the feed. An AI/BI
+dashboard file (`.lvdash.json`) is large and its format is not meant to be written by hand.
+
+**Decision.**
+- **One dashboard, "Sports Odds Live", with four pages:** Fixture board (current state and the SCD 2 history of a
+  selected match), Odds monitor (current prices with the bookmaker margin, 5-minute market activity), Feed
+  health (per Kafka cluster: valid / quarantined / duplicates, latency p95, partition completeness) and Data
+  quality (the latest `dq_checks` run and passed / failed checks per run).
+- **Built in the UI, then imported** with `databricks bundle generate dashboard` into
+  `src/dashboards/sports_odds_dashboard.lvdash.json`, and **bound** to the bundle resource
+  (`bundle deployment bind`), so the dashboard built in the UI stays the managed one, with the same ID.
+- **Portable SQL:** datasets name `schema.table` only; `dataset_catalog: ${var.catalog}` sets the catalog per
+  target. The warehouse comes from the `sql_warehouse_id` lookup (shared with DD-19).
+- `parent_path` is the deploying user's home folder, where the dashboard was built: a different folder would
+  make the deploy delete and re-create it.
+- No refresh schedule: data only changes when the producer and the Job run, and the dashboard queries the
+  warehouse when it is opened.
+- Price history is left out: it exists only in Silver, and dashboards read Gold (DD-01). A
+  `gold.live_odds_history` table would be the place for it.
+
+**Consequences.**
+- The dashboard is versioned and reviewed like the pipelines, and deploys to dev and prod from one file.
+- Changes are made in the UI, then pulled back into the repo:
+  `databricks bundle generate dashboard --resource sports_odds_dashboard --force`, then committed. Editing the
+  JSON by hand is possible but not the normal path.
+- The page `Data quality` reads `ops`; the other pages read `gold`. A business-only audience would get a copy
+  without that page, or a separate dashboard.
+- A first deploy to prod creates a second dashboard with the same name in the same folder; the prod target
+  should then override `display_name`.
+- Observed while building it: the closing prices (winner 1.01, losers 500) make the closing margin slightly
+  negative, and the simulator's draw price does not converge at full time. Gold shows what the feed sent;
+  the draw pricing is a producer follow-up.
