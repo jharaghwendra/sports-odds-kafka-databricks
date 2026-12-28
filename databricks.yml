@@ -56,10 +56,10 @@ variables:
       Gold reads only fixtures whose ID starts with this prefix (DD-18). The producer writes unique IDs
       (fx-<start time>-0001) since Phase 5; older test runs reused fixture-0001 and stay out of Gold.
     default: fx-
-  dq_warehouse_id:
+  sql_warehouse_id:
     description: >-
-      SQL warehouse that runs the data-quality checks (DD-19). Looked up by name at deploy time, so no
-      workspace-specific ID is committed.
+      SQL warehouse for the data-quality checks (DD-19) and the dashboard (DD-20). Looked up by name at deploy
+      time, so no workspace-specific ID is committed.
     lookup:
       warehouse: Serverless Starter Warehouse
   starting_offsets:

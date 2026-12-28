@@ -1,0 +1,21 @@
+# AI/BI dashboard "Sports Odds Live": Fixture board, Odds monitor, Feed health, Data quality (DD-20).
+#
+# Built in the UI, then imported with:
+#   databricks bundle generate dashboard --existing-id <id> --key sports_odds_dashboard \
+#     --dashboard-dir src/dashboards --resource-dir resources
+# After changing it in the UI again, refresh the file with:
+#   databricks bundle generate dashboard --resource sports_odds_dashboard --force
+#
+# The dataset SQL names schema and table only (gold.live_fixture_current). dataset_catalog sets the catalog per
+# target, so the same file serves sports_odds_dev and sports_odds_prod.
+
+resources:
+  dashboards:
+    sports_odds_dashboard:
+      display_name: "Sports Odds Live"
+      file_path: ../src/dashboards/sports_odds_dashboard.lvdash.json
+      warehouse_id: ${var.sql_warehouse_id}
+      dataset_catalog: ${var.catalog}
+      # Keep the dashboard in the user's home folder, where it was built and bound (DD-20). A different
+      # folder would make the deploy delete and re-create it, with a new ID.
+      parent_path: /Workspace/Users/${workspace.current_user.userName}
