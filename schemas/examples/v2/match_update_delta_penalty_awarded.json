@@ -1,0 +1,33 @@
+{
+  "event_id": "5d541dfa-fa40-4164-a562-65b4d9003b3f",
+  "event_type": "livegame",
+  "message_type": "match_update",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0001",
+  "provider_event_time": "2026-12-29T16:48:45.001Z",
+  "producer_sequence": 1038,
+  "feed_type": "delta",
+  "header": {
+    "stage": "second_half",
+    "match_clock": {"match_time": "88:35", "match_minute": 88, "stoppage_minute": 0, "running": true},
+    "bet_status": "stopped",
+    "scout_connected": true,
+    "coverage_level": "deep",
+    "coverage_status": "confirmed",
+    "covered_from": "venue",
+    "expected_latency": "moderate",
+    "var_available": true
+  },
+  "incidents": [
+    {
+      "incident_id": "fx-20261229T145000-0001-inc-0394",
+      "incident_type": "penalty_awarded",
+      "side": "home",
+      "match_clock": "88:35",
+      "recorded_at": "2026-12-29T16:48:45.000Z",
+      "penalty_reason": "foul",
+      "position": {"x": 89, "y": 50}
+    }
+  ],
+  "stats": {"penalties": {"home": 1, "away": 0}}
+}

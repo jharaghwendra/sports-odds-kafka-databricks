@@ -1,4 +1,7 @@
-"""Build the bodies of the six contract 2.0 message types (DD-21) from the state of a fixture.
+"""Build the message bodies of contract 2.0 (DD-21) from the state of a fixture.
+
+Live-game topic: match_list, lineup, match_update (feed_type full, delta or delta_update) and match_stop.
+Live-odds topic: odds_change, bet_stop and bet_settlement.
 
 The envelope fields (event_id, event_type, message_type, schema_version, fixture_id, provider_event_time,
 producer_sequence) are added by the simulator when a message is sent. Every value is copied, so a message
@@ -10,7 +13,11 @@ from __future__ import annotations
 import copy
 
 from producer.fixture import (
+    BASIC_STATS,
+    BEFORE_KICK_OFF_STAGES,
+    DEEP_STATS,
     EXTRA_TIME_STAGES,
+    PLAYING_STAGES,
     REGULAR_TIME_STAGES,
     FixtureState,
     first_half_score,
@@ -37,85 +44,13 @@ from producer.markets import (
 )
 
 SPORT = "football"
+COUNTRY = "Synthland"
 PENALTY_HOME_CHANCE = 0.5  # a penalty shootout is treated as a coin toss when pricing
+FULL_PAGE_SIZE = 200  # a full update with more incidents than this is sent in several pages
+ENDED_STAGES = ("ended", "ended_after_extra_time", "ended_after_penalties", "abandoned")
 
 
-# --- live-game messages ------------------------------------------------------------------------------
-
-
-def snapshot_body(fixture: FixtureState, snapshot_reason: str) -> dict:
-    """The full match state: sent before the match, on every stage change, and on recovery."""
-    score = total_score(fixture)
-    body = {
-        "snapshot_reason": snapshot_reason,
-        "sport": SPORT,
-        "competition": fixture.competition,
-        "knockout": fixture.knockout,
-        "coverage_level": fixture.coverage_level,
-        "home_team": fixture.home_team,
-        "away_team": fixture.away_team,
-        "scheduled_start": time_text(fixture.scheduled_start),
-        "weather": fixture.weather,
-        "pitch_condition": fixture.pitch_condition,
-    }
-
-    if fixture.stage != "not_started":
-        body["attendance"] = fixture.attendance
-        body["kick_off_side"] = fixture.kick_off_side
-
-    body["stage"] = fixture.stage
-
-    if fixture.stage == "interrupted":
-        body["interruption_reason"] = fixture.interruption_reason
-
-    body["match_minute"] = fixture.match_minute
-    body["stoppage_minute"] = fixture.stoppage_minute
-
-    if fixture.added_minutes is not None:
-        body["added_minutes"] = fixture.added_minutes
-
-    body["score"] = score
-    body["period_scores"] = copy.deepcopy(fixture.period_scores)
-
-    if fixture.penalties_started:
-        body["penalty_score"] = dict(fixture.penalty_score)
-
-    body["stats"] = {
-        "yellow_cards": dict(fixture.yellow_cards),
-        "red_cards": dict(fixture.red_cards),
-        "corners": dict(fixture.corners),
-    }
-
-    if fixture.coverage_level == "deep":
-        deep_stats = team_stats_value(fixture)
-        for stat_name in deep_stats:
-            body["stats"][stat_name] = deep_stats[stat_name]
-
-    body["scout_connected"] = fixture.scout_connected
-    body["incidents"] = copy.deepcopy(fixture.incidents)
-
-    # Example: {"snapshot_reason": "stage_change", "stage": "half_time", "score": {"home": 1, "away": 0}, ...}
-    return body
-
-
-def lineup_body(fixture: FixtureState) -> dict:
-    """Both teams' players: the starting eleven and the substitutes."""
-    # Example: {"home_players": [{"player_id": "pl-01-01", "position": "goalkeeper", "starter": True, ...}, ...], ...}
-    return {
-        "home_players": copy.deepcopy(fixture.squads["home"]),
-        "away_players": copy.deepcopy(fixture.squads["away"]),
-    }
-
-
-# Which counter each counted incident type changes (a goal changes the score, which has its own value shape).
-# Every other incident type changes no total and is sent as change_type "incident_added".
-COUNTER_OF_INCIDENT = {
-    "yellow_card": "yellow_cards",
-    "red_card": "red_cards",
-    "yellow_red_card": "red_cards",
-    "corner": "corners",
-    "shootout_scored": "penalty_score",
-}
+# --- live-game: the header that every match_update carries -------------------------------------------
 
 
 def match_clock_text(clock_seconds: int) -> str:
@@ -125,6 +60,174 @@ def match_clock_text(clock_seconds: int) -> str:
 
     # Example: match_clock_text(3252) returns "54:12"
     return f"{minutes}:{seconds:02d}"
+
+
+def bet_status_of(fixture: FixtureState) -> str:
+    """Whether live bets are possible now: not_started before kick-off, open, or stopped."""
+    if fixture.stage in BEFORE_KICK_OFF_STAGES:
+        # Example: before kick-off returns "not_started" (pre-match prices are offered, live betting is not)
+        return "not_started"
+
+    if fixture.stage in ENDED_STAGES or not fixture.markets_open:
+        return "stopped"
+
+    return "open"
+
+
+def match_clock_value(fixture: FixtureState) -> dict:
+    """The match clock: minutes:seconds, the minute as shown (45+2 is minute 45, stoppage 2), and whether
+    it runs (it stops in breaks, interruptions and the shootout)."""
+    clock = {
+        "match_time": match_clock_text(fixture.clock_seconds),
+        "match_minute": fixture.match_minute,
+        "stoppage_minute": fixture.stoppage_minute,
+        "running": fixture.stage in PLAYING_STAGES,
+    }
+
+    if fixture.added_minutes is not None:
+        clock["added_minutes"] = fixture.added_minutes
+
+    # Example: {"match_time": "46:12", "match_minute": 45, "stoppage_minute": 1, "running": True, "added_minutes": 3}
+    return clock
+
+
+def header_body(fixture: FixtureState) -> dict:
+    """The match header: stage, clock, bet status and coverage, as they are right now."""
+    header = {"stage": fixture.stage}
+
+    if fixture.stage == "interrupted":
+        header["interruption_reason"] = fixture.interruption_reason
+
+    header["match_clock"] = match_clock_value(fixture)
+    header["bet_status"] = bet_status_of(fixture)
+    header["scout_connected"] = fixture.scout_connected
+    header["coverage_level"] = fixture.coverage_level
+    header["coverage_status"] = fixture.coverage_status
+    header["covered_from"] = fixture.covered_from
+    header["expected_latency"] = fixture.expected_latency
+    header["var_available"] = fixture.var_available
+
+    # Example: {"stage": "second_half", "match_clock": {...}, "bet_status": "open", "scout_connected": True, ...}
+    return header
+
+
+# --- live-game: full updates -------------------------------------------------------------------------
+
+
+def team_abbreviation(team_name: str) -> str:
+    """Three capital letters from the first word of a team name."""
+    # Example: team_abbreviation("Northbridge Rovers") returns "NOR"
+    return team_name[:3].upper()
+
+
+def match_info_body(fixture: FixtureState) -> dict:
+    """What does not change during the match: teams, competition, venue conditions."""
+    info = {
+        "sport": SPORT,
+        "country": COUNTRY,
+        "competition": fixture.competition,
+        "knockout": fixture.knockout,
+        "home_team": fixture.home_team,
+        "home_abbreviation": team_abbreviation(fixture.home_team),
+        "away_team": fixture.away_team,
+        "away_abbreviation": team_abbreviation(fixture.away_team),
+        "scheduled_start": time_text(fixture.scheduled_start),
+        "weather": fixture.weather,
+        "pitch_condition": fixture.pitch_condition,
+    }
+
+    if fixture.stage not in BEFORE_KICK_OFF_STAGES:
+        info["attendance"] = fixture.attendance
+        info["kick_off_side"] = fixture.kick_off_side
+
+    # Example: {"sport": "football", "home_team": "Northbridge Rovers", "home_abbreviation": "NOR", ...}
+    return info
+
+
+def stats_value(fixture: FixtureState) -> dict:
+    """Every statistic the match covers: the basic counts, plus the deep counts and possession if deep."""
+    stats = {}
+
+    for stat_name in BASIC_STATS:
+        stats[stat_name] = dict(fixture.stats[stat_name])
+
+    if fixture.coverage_level == "deep":
+        for stat_name in DEEP_STATS:
+            stats[stat_name] = dict(fixture.stats[stat_name])
+        stats["possession"] = dict(fixture.possession)
+
+    # Example: {"yellow_cards": {"home": 1, "away": 2}, "red_cards": {...}, "corners": {...}, "penalties": {...}}
+    return stats
+
+
+def full_update_pages(fixture: FixtureState, update_reason: str) -> list[dict]:
+    """The full match state: before the match, on every stage change, and on recovery.
+
+    Every incident so far is included. A long match has many incidents, so they are split into pages of
+    FULL_PAGE_SIZE; every page repeats the rest of the state, and page_count says how many to expect.
+    """
+    pages_of_incidents = []
+    current_page = []
+
+    for incident in fixture.incidents:
+        current_page.append(copy.deepcopy(incident))
+        if len(current_page) == FULL_PAGE_SIZE:
+            pages_of_incidents.append(current_page)
+            current_page = []
+
+    if len(current_page) > 0 or len(pages_of_incidents) == 0:
+        pages_of_incidents.append(current_page)
+
+    page_count = len(pages_of_incidents)
+    bodies = []
+
+    for page_number in range(1, page_count + 1):
+        body = {
+            "feed_type": "full",
+            "update_reason": update_reason,
+            "page": page_number,
+            "page_count": page_count,
+            "header": header_body(fixture),
+            "match_info": match_info_body(fixture),
+            "score": total_score(fixture),
+            "period_scores": copy.deepcopy(fixture.period_scores),
+        }
+
+        if fixture.penalties_started:
+            body["penalty_score"] = dict(fixture.penalty_score)
+
+        body["stats"] = stats_value(fixture)
+        body["incidents"] = pages_of_incidents[page_number - 1]
+        bodies.append(body)
+
+    # Example: one page for a basic match: [{"feed_type": "full", "page": 1, "page_count": 1, ...}]
+    return bodies
+
+
+# --- live-game: deltas and corrections ---------------------------------------------------------------
+
+
+# Which statistics each counted incident type changes (a goal also changes the score).
+STATS_OF_INCIDENT = {
+    "goal": ("shots_on_target",),
+    "yellow_card": ("yellow_cards",),
+    "red_card": ("red_cards",),
+    "yellow_red_card": ("red_cards",),
+    "corner": ("corners",),
+    "penalty_awarded": ("penalties",),
+    "penalty_missed": ("shots_off_target",),
+    "attack": ("attacks",),
+    "dangerous_attack": ("dangerous_attacks",),
+    "shot_on_target": ("shots_on_target", "goalkeeper_saves"),
+    "shot_off_target": ("shots_off_target",),
+    "woodwork": ("shots_off_target",),
+    "shot_blocked": ("shots_blocked",),
+    "free_kick": ("free_kicks",),
+    "goal_kick": ("goal_kicks",),
+    "throw_in": ("throw_ins",),
+    "offside": ("offsides",),
+    "injury": ("injuries",),
+}
 
 
 def new_incident(fixture: FixtureState, incident_type: str, side: str) -> dict:
@@ -154,116 +257,98 @@ def remove_incident(fixture: FixtureState, incident: dict) -> None:
     fixture.incidents = remaining
 
 
-def change_body(change_type: str, value: dict) -> dict:
-    # Example: change_body("stage", {"stage": "interrupted"}) returns {"change_type": "stage", "value": {...}}
-    return {"change_type": change_type, "value": value}
+def add_to_delta(
+    delta: dict,
+    fixture: FixtureState,
+    incident: dict | None = None,
+    stat_names: tuple[str, ...] = (),
+    with_score: bool = False,
+    with_penalty_score: bool = False,
+) -> None:
+    """Add what changed to a delta (or a correction) being built: a new incident, the current totals of
+    the changed statistics, the score. A deep statistic is left out of a basic-coverage match."""
+    if incident is not None:
+        if "incidents" not in delta:
+            delta["incidents"] = []
+        delta["incidents"].append(copy.deepcopy(incident))
+
+    if with_score:
+        delta["score"] = total_score(fixture)
+        delta["period_scores"] = copy.deepcopy(fixture.period_scores)
+
+    if with_penalty_score:
+        delta["penalty_score"] = dict(fixture.penalty_score)
+
+    for stat_name in stat_names:
+        is_deep_stat = stat_name in DEEP_STATS or stat_name == "possession"
+        if is_deep_stat and fixture.coverage_level != "deep":
+            continue
+
+        if "stats" not in delta:
+            delta["stats"] = {}
+
+        if stat_name == "possession":
+            delta["stats"]["possession"] = dict(fixture.possession)
+        else:
+            delta["stats"][stat_name] = dict(fixture.stats[stat_name])
 
 
-def clock_change_body(fixture: FixtureState) -> dict:
-    value = {"match_minute": fixture.match_minute, "stoppage_minute": fixture.stoppage_minute}
+def correction_body(fixture: FixtureState, corrected: dict | None = None, deleted: dict | None = None) -> dict:
+    """A delta_update: an incident sent earlier, corrected (a detail added later) or deleted.
 
-    # Example: {"change_type": "match_clock", "value": {"match_minute": 54, "stoppage_minute": 0}}
-    return change_body("match_clock", value)
-
-
-def score_value(fixture: FixtureState) -> dict:
-    score = total_score(fixture)
-    # Example: {"home": 2, "away": 0, "period_scores": [{"period": 1, "home": 1, "away": 0}, ...]}
-    return {"home": score["home"], "away": score["away"], "period_scores": copy.deepcopy(fixture.period_scores)}
-
-
-def counter_value(fixture: FixtureState, counter_name: str) -> dict:
-    """The current home/away totals of a counter: yellow_cards, red_cards, corners or penalty_score."""
-    if counter_name == "yellow_cards":
-        counter = fixture.yellow_cards
-    elif counter_name == "red_cards":
-        counter = fixture.red_cards
-    elif counter_name == "corners":
-        counter = fixture.corners
-    else:
-        counter = fixture.penalty_score
-
-    # Example: counter_value(fixture, "corners") returns {"home": 4, "away": 2}
-    return dict(counter)
-
-
-def incident_change_body(fixture: FixtureState, incident: dict) -> dict:
-    """The change an incident causes: the new totals of its field group, plus the incident itself.
-
-    An incident that changes no total (a substitution, a VAR review, ...) is sent as "incident_added".
+    A deleted counted incident also carries the corrected totals: the score for a goal, the statistic for
+    a card, a corner or a penalty.
     """
-    incident_type = incident["incident_type"]
+    body = {}
 
-    if incident_type == "goal":
-        body = change_body("score", score_value(fixture))
-    elif incident_type in COUNTER_OF_INCIDENT:
-        counter_name = COUNTER_OF_INCIDENT[incident_type]
-        body = change_body(counter_name, counter_value(fixture, counter_name))
-    else:
-        body = {"change_type": "incident_added"}
+    if corrected is not None:
+        body["incidents"] = [copy.deepcopy(corrected)]
 
-    body["incident"] = copy.deepcopy(incident)
+    if deleted is not None:
+        body["deleted_incidents"] = [copy.deepcopy(deleted)]
+        stat_names = STATS_OF_INCIDENT.get(deleted["incident_type"], ())
+        add_to_delta(body, fixture, None, stat_names, deleted["incident_type"] == "goal")
 
-    # Example: {"change_type": "corners", "value": {"home": 3, "away": 1}, "incident": {...}}
+    # Example: {"deleted_incidents": [{"incident_type": "goal", ...}], "score": {...}, "period_scores": [...]}
     return body
 
 
-def incident_update_body(incident: dict) -> dict:
-    """A correction: the same incident re-sent with details added later (the player)."""
-    # Example: {"change_type": "incident_update", "incident": {"incident_id": ..., "player": {...}}}
-    return {"change_type": "incident_update", "incident": copy.deepcopy(incident)}
+# --- live-game: the other message types --------------------------------------------------------------
 
 
-def incident_deleted_body(fixture: FixtureState, incident: dict) -> dict:
-    """An incident taken back: the deleted incident, plus the corrected totals of its field group when it
-    was a counted incident (a deleted penalty_awarded changes no total, so it has no value)."""
-    body = {"change_type": "incident_deleted", "deleted_incident": copy.deepcopy(incident)}
-    incident_type = incident["incident_type"]
-
-    if incident_type == "goal":
-        body["value"] = score_value(fixture)
-    elif incident_type in COUNTER_OF_INCIDENT:
-        body["value"] = counter_value(fixture, COUNTER_OF_INCIDENT[incident_type])
-
-    # Example: {"change_type": "incident_deleted", "deleted_incident": {...}, "value": {"home": 1, "away": 0, ...}}
-    return body
-
-
-def stage_change_body(stage: str, interruption_reason: str | None = None) -> dict:
-    """A stage change; an interruption also says why play stopped."""
-    value = {"stage": stage}
-
-    if interruption_reason is not None:
-        value["interruption_reason"] = interruption_reason
-
-    # Example: stage_change_body("interrupted", "injury") returns {"change_type": "stage", "value": {...}}
-    return change_body("stage", value)
-
-
-def added_time_body(added_minutes: int) -> dict:
-    # Example: added_time_body(4) returns {"change_type": "added_time", "value": {"added_minutes": 4}}
-    return change_body("added_time", {"added_minutes": added_minutes})
-
-
-def team_stats_value(fixture: FixtureState) -> dict:
-    """The deep-coverage totals: shots, dangerous attacks and possession."""
-    # Example: {"shots_on_target": {"home": 3, "away": 1}, ..., "possession": {"home": 56, "away": 44}}
+def lineup_body(fixture: FixtureState) -> dict:
+    """Both teams' players: the starting eleven and the substitutes."""
+    # Example: {"home_players": [{"player_id": "pl-01-01", "position": "goalkeeper", "starter": True, ...}, ...], ...}
     return {
-        "shots_on_target": dict(fixture.shots_on_target),
-        "shots_off_target": dict(fixture.shots_off_target),
-        "dangerous_attacks": dict(fixture.dangerous_attacks),
-        "possession": dict(fixture.possession),
+        "home_players": copy.deepcopy(fixture.squads["home"]),
+        "away_players": copy.deepcopy(fixture.squads["away"]),
     }
 
 
-def team_stats_body(fixture: FixtureState) -> dict:
-    # Example: {"change_type": "team_stats", "value": {"shots_on_target": {...}, ...}}
-    return change_body("team_stats", team_stats_value(fixture))
+def match_list_body(fixtures: list[FixtureState]) -> dict:
+    """The matches the feed covers today, sent once before the first match."""
+    entries = []
+
+    for fixture in fixtures:
+        entries.append(
+            {
+                "fixture_id": fixture.fixture_id,
+                "sport": SPORT,
+                "competition": fixture.competition,
+                "home_team": fixture.home_team,
+                "away_team": fixture.away_team,
+                "scheduled_start": time_text(fixture.scheduled_start),
+                "coverage_level": fixture.coverage_level,
+            }
+        )
+
+    # Example: {"fixtures": [{"fixture_id": "fixture-0001", "home_team": "Northbridge Rovers", ...}, ...]}
+    return {"fixtures": entries}
 
 
-def scout_connection_body(connected: bool) -> dict:
-    # Example: scout_connection_body(False) returns {"change_type": "scout_connection", "value": {...: False}}
-    return change_body("scout_connection", {"scout_connected": connected})
+def match_stop_body(stop_reason: str) -> dict:
+    # Example: match_stop_body("ended") returns {"stop_reason": "ended"}
+    return {"stop_reason": stop_reason}
 
 
 # --- live-odds messages ------------------------------------------------------------------------------

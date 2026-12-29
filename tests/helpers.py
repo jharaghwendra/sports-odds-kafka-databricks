@@ -77,6 +77,66 @@ def payloads_of_type(records: list[OutgoingRecord], message_type: str) -> list[d
     return payloads
 
 
+def is_update(payload: dict, feed_type: str) -> bool:
+    """True for a match_update of the given feed type: "full", "delta" or "delta_update"."""
+    return payload["message_type"] == "match_update" and payload["feed_type"] == feed_type
+
+
+def full_states(payloads: list[dict]) -> list[dict]:
+    """Every full update, with its pages joined: one dict per full update, its incidents from all pages."""
+    states = []
+
+    for payload in payloads:
+        if not is_update(payload, "full"):
+            continue
+        if payload["page"] == 1:
+            state = dict(payload)
+            state["incidents"] = list(payload["incidents"])
+            states.append(state)
+        else:
+            states[-1]["incidents"].extend(payload["incidents"])
+
+    return states
+
+
+def last_full(records: list[OutgoingRecord]) -> dict:
+    """The last full update of a match (pages joined): the final state."""
+    return full_states(payloads_of(records))[-1]
+
+
+def apply_update(incidents: list[dict], payload: dict) -> list[dict]:
+    """Apply one live-game message to a list of live incidents, as a consumer would.
+
+    A full update's first page replaces the list, a later page adds to it; a delta adds its incidents;
+    a delta_update replaces corrected incidents and removes deleted ones.
+    """
+    if payload["message_type"] != "match_update":
+        return incidents  # match_list, lineup and match_stop carry no incidents
+
+    if payload["feed_type"] == "full":
+        if payload["page"] == 1:
+            return list(payload["incidents"])
+        return incidents + list(payload["incidents"])
+
+    if payload["feed_type"] == "delta":
+        return incidents + list(payload.get("incidents", []))
+
+    corrected = {}
+    for incident in payload.get("incidents", []):
+        corrected[incident["incident_id"]] = incident
+
+    deleted_ids = set()
+    for incident in payload.get("deleted_incidents", []):
+        deleted_ids.add(incident["incident_id"])
+
+    result = []
+    for incident in incidents:
+        if incident["incident_id"] in deleted_ids:
+            continue
+        result.append(corrected.get(incident["incident_id"], incident))
+    return result
+
+
 def load_validator(file_name: str) -> Draft202012Validator:
     """Load one JSON Schema file from schemas/ and return a validator for it."""
     schema_path = SCHEMA_DIR / file_name

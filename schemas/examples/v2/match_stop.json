@@ -1,0 +1,10 @@
+{
+  "event_id": "ddbe4c8f-f5c4-470e-a283-cbfbc4a95715",
+  "event_type": "livegame",
+  "message_type": "match_stop",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0004",
+  "provider_event_time": "2026-12-29T16:55:08.003Z",
+  "producer_sequence": 663,
+  "stop_reason": "ended"
+}

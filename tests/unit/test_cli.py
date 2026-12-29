@@ -114,6 +114,8 @@ def records_line(error_text: str) -> int:
         ["--speed", "-1"],
         ["--knockout-rate", "1.5"],
         ["--deep-coverage-rate", "1.5"],
+        ["--var-rate", "1.2"],
+        ["--delay-rate", "-0.1"],
         ["--interruption-rate", "-0.5"],
         ["--goal-cancel-rate", "-0.1"],
         ["--recovery-rate", "2"],
@@ -137,6 +139,8 @@ def test_default_options_are_valid():
     assert args.speed == 0.0
     assert args.knockout_rate == 0.5
     assert args.deep_coverage_rate == 0.5
+    assert args.var_rate == 0.8
+    assert args.delay_rate == 0.1
     assert args.interruption_rate == 0.15
     assert args.livegame_topic == "sports.livegame.v1"
     assert args.liveodds_topic == "sports.liveodds.v1"
@@ -224,24 +228,25 @@ def test_dry_run_prints_one_json_line_per_record(capsys):
     for line in lines:
         parsed = json.loads(line)
         assert set(parsed.keys()) == {"topic", "key", "value", "faults"}
-        assert parsed["key"] == "fx-20260101T150000-0001"
+        assert parsed["key"] in ("match_list", "fx-20260101T150000-0001")
         assert parsed["value"]["schema_version"] == "2.0"
 
 
 def test_summary_reports_scenarios(capsys):
     cli.main(DRY_RUN_ARGS + ["--recovery-rate", "1"])
     error_text = capsys.readouterr().err
-    assert "'recovery_snapshot': 1" in error_text
+    assert "'recovery_update': 1" in error_text
 
 
 # ---------- fixture IDs ----------
 
 
 def first_key(capsys, argv: list[str]) -> str:
-    """Run a dry run and return the Kafka key (the fixture_id) of the first record."""
+    """Run a dry run and return the Kafka key (the fixture_id) of the first record after the match_list."""
     cli.main(argv)
-    first_line = capsys.readouterr().out.splitlines()[0]
-    return json.loads(first_line)["key"]
+    lines = capsys.readouterr().out.splitlines()
+    assert json.loads(lines[0])["key"] == "match_list"
+    return json.loads(lines[1])["key"]
 
 
 def test_fixture_ids_come_from_the_start_time_by_default(capsys):

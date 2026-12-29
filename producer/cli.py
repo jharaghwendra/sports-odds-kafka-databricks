@@ -33,7 +33,7 @@ LATE_DELAY_MINUTES = 15  # late records arrive about 15 minutes of event time af
 SCENARIO_NAMES = (
     "goal_cancelled",
     "card_deleted",
-    "recovery_snapshot",
+    "recovery_update",
     "feed_health",
     "scout_disconnected",
     "sent_after_reconnect",
@@ -56,7 +56,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, help="random seed; same seed + same --start-time = identical output")
     parser.add_argument(
         "--start-time",
-        help="event time of the first message (the pre-match snapshot), ISO-8601 UTC, e.g. 2026-01-01T15:00:00Z "
+        help="event time of the first pre-match update, ISO-8601 UTC, e.g. 2026-01-01T15:00:00Z "
         "(default: now with --speed above 0, otherwise chosen so the matches end about now)",
     )
     parser.add_argument(
@@ -72,7 +72,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         type=float,
         default=0.5,
         metavar="RATE",
-        help="share of matches with deep coverage: shots, dangerous attacks and possession",
+        help="share of matches with deep coverage: attacks, shots, set pieces, possession and pitch positions",
+    )
+    parser.add_argument(
+        "--var-rate", type=float, default=0.8, metavar="RATE", help="share of matches with a video referee (VAR)"
+    )
+    parser.add_argument(
+        "--delay-rate", type=float, default=0.1, metavar="RATE", help="share of matches that kick off 5-15 minutes late"
     )
     parser.add_argument(
         "--interruption-rate",
@@ -92,7 +98,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="share of yellow cards entered by mistake and deleted",
     )
     parser.add_argument(
-        "--recovery-rate", type=float, default=0.0, metavar="RATE", help="share of matches with a recovery snapshot"
+        "--recovery-rate", type=float, default=0.0, metavar="RATE", help="share of matches with a recovery full update"
     )
     parser.add_argument(
         "--feed-health-rate",
@@ -138,6 +144,8 @@ def validate_args(args: argparse.Namespace) -> None:
     rates = {
         "--knockout-rate": args.knockout_rate,
         "--deep-coverage-rate": args.deep_coverage_rate,
+        "--var-rate": args.var_rate,
+        "--delay-rate": args.delay_rate,
         "--interruption-rate": args.interruption_rate,
         "--goal-cancel-rate": args.goal_cancel_rate,
         "--card-delete-rate": args.card_delete_rate,
@@ -259,7 +267,7 @@ def count_scenarios(records: list[OutgoingRecord]) -> dict[str, int]:
             if fault in counts:
                 counts[fault] = counts[fault] + 1
 
-    # Example: {"goal_cancelled": 1, "recovery_snapshot": 0, "abandoned": 0}
+    # Example: {"goal_cancelled": 1, "recovery_update": 0, "abandoned": 0}
     return counts
 
 
@@ -349,6 +357,8 @@ def main(argv: list[str] | None = None) -> int:
     settings = SimulationSettings(
         knockout_rate=args.knockout_rate,
         deep_coverage_rate=args.deep_coverage_rate,
+        var_rate=args.var_rate,
+        delay_rate=args.delay_rate,
         interruption_rate=args.interruption_rate,
         goal_cancel_rate=args.goal_cancel_rate,
         card_delete_rate=args.card_delete_rate,

@@ -1,0 +1,111 @@
+{
+  "event_id": "1209d06f-6994-4e80-8d39-e00514d436ed",
+  "event_type": "livegame",
+  "message_type": "match_update",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0001",
+  "provider_event_time": "2026-12-29T16:53:17.002Z",
+  "producer_sequence": 1077,
+  "feed_type": "full",
+  "update_reason": "stage_change",
+  "page": 3,
+  "page_count": 3,
+  "header": {
+    "stage": "awaiting_extra_time",
+    "match_clock": {"match_time": "93:07", "match_minute": 90, "stoppage_minute": 3, "running": false},
+    "bet_status": "open",
+    "scout_connected": true,
+    "coverage_level": "deep",
+    "coverage_status": "confirmed",
+    "covered_from": "venue",
+    "expected_latency": "moderate",
+    "var_available": true
+  },
+  "match_info": {
+    "sport": "football",
+    "country": "Synthland",
+    "competition": "Synthetic Cup",
+    "knockout": true,
+    "home_team": "Northbridge Rovers",
+    "home_abbreviation": "NOR",
+    "away_team": "Eastfield Athletic",
+    "away_abbreviation": "EAS",
+    "scheduled_start": "2026-12-29T15:00:00.000Z",
+    "weather": "medium",
+    "pitch_condition": "good",
+    "attendance": 21454,
+    "kick_off_side": "home"
+  },
+  "score": {"home": 1, "away": 1},
+  "period_scores": [{"period": 1, "home": 0, "away": 0}, {"period": 2, "home": 1, "away": 1}],
+  "stats": {
+    "yellow_cards": {"home": 1, "away": 1},
+    "red_cards": {"home": 0, "away": 0},
+    "corners": {"home": 6, "away": 4},
+    "penalties": {"home": 1, "away": 0},
+    "attacks": {"home": 44, "away": 54},
+    "dangerous_attacks": {"home": 44, "away": 51},
+    "shots_on_target": {"home": 4, "away": 3},
+    "shots_off_target": {"home": 4, "away": 9},
+    "shots_blocked": {"home": 3, "away": 5},
+    "goalkeeper_saves": {"home": 2, "away": 3},
+    "free_kicks": {"home": 18, "away": 10},
+    "goal_kicks": {"home": 4, "away": 6},
+    "throw_ins": {"home": 19, "away": 27},
+    "offsides": {"home": 4, "away": 0},
+    "injuries": {"home": 1, "away": 3},
+    "possession": {"home": 53, "away": 47}
+  },
+  "incidents": [
+    {
+      "incident_id": "fx-20261229T145000-0001-inc-0401",
+      "incident_type": "throw_in",
+      "side": "away",
+      "match_clock": "91:41",
+      "recorded_at": "2026-12-29T16:51:51.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0001-inc-0402",
+      "incident_type": "shot_off_target",
+      "side": "away",
+      "match_clock": "91:51",
+      "recorded_at": "2026-12-29T16:52:01.000Z",
+      "position": {"x": 8, "y": 77}
+    },
+    {
+      "incident_id": "fx-20261229T145000-0001-inc-0403",
+      "incident_type": "dangerous_attack",
+      "side": "away",
+      "match_clock": "92:17",
+      "recorded_at": "2026-12-29T16:52:27.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0001-inc-0404",
+      "incident_type": "throw_in",
+      "side": "home",
+      "match_clock": "92:21",
+      "recorded_at": "2026-12-29T16:52:31.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0001-inc-0405",
+      "incident_type": "ball_safe",
+      "side": "home",
+      "match_clock": "92:43",
+      "recorded_at": "2026-12-29T16:52:53.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0001-inc-0406",
+      "incident_type": "throw_in",
+      "side": "away",
+      "match_clock": "92:53",
+      "recorded_at": "2026-12-29T16:53:03.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0001-inc-0407",
+      "incident_type": "ball_safe",
+      "side": "away",
+      "match_clock": "92:59",
+      "recorded_at": "2026-12-29T16:53:09.000Z"
+    }
+  ]
+}

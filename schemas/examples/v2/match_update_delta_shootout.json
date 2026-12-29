@@ -1,0 +1,32 @@
+{
+  "event_id": "c2fbee01-d2be-4ec7-ac8e-d59bdad8ce71",
+  "event_type": "livegame",
+  "message_type": "match_update",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0005",
+  "provider_event_time": "2026-12-29T17:53:20.000Z",
+  "producer_sequence": 1577,
+  "feed_type": "delta",
+  "header": {
+    "stage": "penalties",
+    "match_clock": {"match_time": "120:00", "match_minute": 120, "stoppage_minute": 0, "running": false},
+    "bet_status": "stopped",
+    "scout_connected": true,
+    "coverage_level": "deep",
+    "coverage_status": "confirmed",
+    "covered_from": "venue",
+    "expected_latency": "low",
+    "var_available": true
+  },
+  "incidents": [
+    {
+      "incident_id": "fx-20261229T145000-0005-inc-0572",
+      "incident_type": "shootout_scored",
+      "side": "home",
+      "match_clock": "120:00",
+      "recorded_at": "2026-12-29T17:53:20.000Z",
+      "player": {"player_id": "pl-09-37", "name": "Sam Ruiz", "shirt_number": 37}
+    }
+  ],
+  "penalty_score": {"home": 1, "away": 0}
+}

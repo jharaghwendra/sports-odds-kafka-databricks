@@ -7,9 +7,32 @@ from datetime import datetime
 
 from producer.records import OutgoingRecord
 
+# Stages before kick-off: the whole match is still to play ("delayed" = kick-off is late).
+BEFORE_KICK_OFF_STAGES = ("not_started", "delayed")
+
 # Stages in which each kind of market still has minutes to play (used for pricing).
-REGULAR_TIME_STAGES = ("not_started", "first_half", "half_time", "second_half")
+REGULAR_TIME_STAGES = ("not_started", "delayed", "first_half", "half_time", "second_half")
 EXTRA_TIME_STAGES = ("awaiting_extra_time", "extra_time_first_half", "extra_time_half_time", "extra_time_second_half")
+
+# Stages in which the match clock runs.
+PLAYING_STAGES = ("first_half", "second_half", "extra_time_first_half", "extra_time_second_half")
+
+# Counted statistics, as home/away totals. Every match counts the basic ones; deep-coverage matches also
+# count the deep ones (and possession, which is a share, not a count).
+BASIC_STATS = ("yellow_cards", "red_cards", "corners", "penalties")
+DEEP_STATS = (
+    "attacks",
+    "dangerous_attacks",
+    "shots_on_target",
+    "shots_off_target",
+    "shots_blocked",
+    "goalkeeper_saves",
+    "free_kicks",
+    "goal_kicks",
+    "throw_ins",
+    "offsides",
+    "injuries",
+)
 
 # How a red card changes the goal rates: the team with fewer players scores less, the other team more.
 RED_CARD_OWN_FACTOR = 0.7
@@ -28,6 +51,19 @@ def even_possession() -> dict[str, int]:
     return {"home": 50, "away": 50}
 
 
+def zero_stats() -> dict[str, dict[str, int]]:
+    """Every counted statistic at 0 for both teams (deep ones too; only deep matches send them)."""
+    stats = {}
+
+    for stat_name in BASIC_STATS:
+        stats[stat_name] = zero_counts()
+    for stat_name in DEEP_STATS:
+        stats[stat_name] = zero_counts()
+
+    # Example: {"yellow_cards": {"home": 0, "away": 0}, ..., "injuries": {"home": 0, "away": 0}}
+    return stats
+
+
 @dataclass
 class FixtureState:
     """Everything we remember about one match while simulating it."""
@@ -43,8 +79,13 @@ class FixtureState:
     stoppage_minutes: list[int]  # added minutes announced for period 1, 2, 3 and 4, drawn before the match
     extra_seconds: list[int] = field(default_factory=list)  # seconds played beyond the announced added time
 
-    # Match context, drawn before the match.
-    coverage_level: str = "basic"  # "deep" matches also send shots, dangerous attacks and possession
+    # Match context and coverage, drawn before the match.
+    coverage_level: str = "basic"  # "deep" matches also send attacks, shots, set pieces and possession
+    covered_from: str = "venue"  # the scout works at the venue, or from a TV picture
+    expected_latency: str = "low"  # how far the feed is expected to run behind the pitch
+    coverage_status: str = "confirmed"  # "unconfirmed" until the scout is confirmed (at kick-off at the latest)
+    var_available: bool = True  # False: no video referee, so no VAR reviews in this match
+    kick_off_delay_seconds: int = 0  # above 0: kick-off is this late, the stage is "delayed" meanwhile
     weather: str = "good"
     pitch_condition: str = "good"
     attendance: int = 0
@@ -60,7 +101,7 @@ class FixtureState:
 
     # Scenarios, drawn before the match. A period of None means the scenario does not happen.
     abandon_second: int | None = None  # second of the second half at which the match is abandoned
-    recovery_period: int | None = None  # a recovery snapshot is re-sent in this period ...
+    recovery_period: int | None = None  # a recovery full update is re-sent in this period ...
     recovery_second: int = 0  # ... at this second
     feed_health_period: int | None = None  # a feed-health bet stop happens in this period ...
     feed_health_second: int = 0
@@ -78,12 +119,7 @@ class FixtureState:
     added_minutes: int | None = None  # added time announced for the current period
     seconds_left_in_period: int = 0
     period_scores: list[dict] = field(default_factory=list)
-    yellow_cards: dict = field(default_factory=zero_counts)
-    red_cards: dict = field(default_factory=zero_counts)
-    corners: dict = field(default_factory=zero_counts)
-    shots_on_target: dict = field(default_factory=zero_counts)  # deep coverage only, goals included
-    shots_off_target: dict = field(default_factory=zero_counts)
-    dangerous_attacks: dict = field(default_factory=zero_counts)
+    stats: dict = field(default_factory=zero_stats)  # stat name -> {"home": n, "away": n}, see BASIC_STATS
     possession: dict = field(default_factory=even_possession)  # percent, home + away = 100
     penalties_started: bool = False
     penalty_score: dict = field(default_factory=zero_counts)
@@ -96,9 +132,15 @@ class FixtureState:
 
     markets_open: bool = True  # False after a bet_stop, until the markets reopen
     feed_problem: bool = False  # True during a feed-health problem: markets cannot reopen
-    scout_connected: bool = True  # False while the scout is offline: changes are held back
-    held_changes: list[tuple[dict, tuple[str, ...]]] = field(default_factory=list)  # (body, scenario tags)
+    scout_connected: bool = True  # False while the scout is offline: updates are held back
+    held_updates: list[tuple[str, dict, list[str]]] = field(default_factory=list)  # (feed_type, body, tags)
     settled_market_keys: set = field(default_factory=set)
+
+    # The delta being collected for the current second: everything that happens in one second goes out
+    # as one match_update (feed_type delta), like the real feed batches its events.
+    pending_delta: dict | None = None
+    pending_tags: list[str] = field(default_factory=list)
+    pending_time: datetime | None = None
 
     current_time: datetime | None = None  # the time of the moment being simulated
     last_event_time: datetime | None = None
@@ -176,8 +218,8 @@ def team_goal_rate(fixture: FixtureState, side: str) -> float:
     else:
         rate = fixture.away_goal_rate
 
-    own_red_cards = fixture.red_cards[side]
-    opponent_red_cards = fixture.red_cards[other_side(side)]
+    own_red_cards = fixture.stats["red_cards"][side]
+    opponent_red_cards = fixture.stats["red_cards"][other_side(side)]
     rate = rate * (RED_CARD_OWN_FACTOR**own_red_cards) * (RED_CARD_OPPONENT_FACTOR**opponent_red_cards)
 
     # Example: a home rate of 1.5 with one away red card returns 1.725
@@ -193,7 +235,7 @@ def minutes_left_in_first_half(fixture: FixtureState) -> float:
     """Minutes still to play that count for half-time markets."""
     first_half_length = 45 + fixture.stoppage_minutes[0]
 
-    if fixture.stage == "not_started":
+    if fixture.stage in BEFORE_KICK_OFF_STAGES:
         minutes = first_half_length
     elif fixture.stage == "first_half":
         minutes = minutes_left_in_period(fixture)
@@ -208,7 +250,7 @@ def minutes_left_in_regular_time(fixture: FixtureState) -> float:
     """Minutes still to play that count for 90-minute markets."""
     second_half_length = 45 + fixture.stoppage_minutes[1]
 
-    if fixture.stage == "not_started":
+    if fixture.stage in BEFORE_KICK_OFF_STAGES:
         minutes = 45 + fixture.stoppage_minutes[0] + second_half_length
     elif fixture.stage == "first_half":
         minutes = minutes_left_in_period(fixture) + second_half_length

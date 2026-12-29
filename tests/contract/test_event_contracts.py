@@ -9,12 +9,15 @@ from datetime import datetime
 
 import pytest
 
+from producer import simulator
 from producer.faults import (
     BET_SETTLEMENT_INVALID_FAULTS,
     BET_STOP_INVALID_FAULTS,
     COMMON_INVALID_FAULTS,
     LINEUP_INVALID_FAULTS,
-    LIVEGAME_INVALID_FAULTS,
+    MATCH_LIST_INVALID_FAULTS,
+    MATCH_STOP_INVALID_FAULTS,
+    MATCH_UPDATE_INVALID_FAULTS,
     ODDS_CHANGE_INVALID_FAULTS,
     make_invalid,
 )
@@ -31,6 +34,7 @@ EVERY_SCENARIO = SimulationSettings(
     scout_disconnect_rate=1.0,
     abandon_rate=0.25,
     interruption_rate=0.5,
+    delay_rate=0.5,
 )
 RECORDS = make_records(fixture_count=4, seed=101, settings=EVERY_SCENARIO)  # a seed that has every scenario
 PENALTIES_MATCH = play_one_match(SimulationSettings(knockout_rate=1.0), seed=7, home_goal_rate=0.0, away_goal_rate=0.0)
@@ -47,16 +51,31 @@ def schema_errors(payload: dict) -> list[str]:
 
 def build_invalid_cases() -> list[tuple[str, str]]:
     """Every (message_type, fault) combination the producer can inject."""
-    message_types = ("match_snapshot", "match_change", "lineup", "odds_change", "bet_stop", "bet_settlement")
+    message_types = (
+        "match_list",
+        "lineup",
+        "full",
+        "delta",
+        "delta_update",
+        "match_stop",
+        "odds_change",
+        "bet_stop",
+        "bet_settlement",
+    )
     cases = []
 
     for message_type in message_types:
         for fault in COMMON_INVALID_FAULTS:
             cases.append((message_type, fault))
 
-    for fault in LIVEGAME_INVALID_FAULTS:
-        cases.append(("match_snapshot", fault))
-        cases.append(("match_change", fault))
+    for fault in MATCH_UPDATE_INVALID_FAULTS:
+        cases.append(("full", fault))
+        cases.append(("delta", fault))
+        cases.append(("delta_update", fault))
+    for fault in MATCH_LIST_INVALID_FAULTS:
+        cases.append(("match_list", fault))
+    for fault in MATCH_STOP_INVALID_FAULTS:
+        cases.append(("match_stop", fault))
     for fault in LINEUP_INVALID_FAULTS:
         cases.append(("lineup", fault))
     for fault in ODDS_CHANGE_INVALID_FAULTS:
@@ -83,20 +102,24 @@ def test_contract_holds_across_seeds(seed):
 
 def test_generated_messages_cover_every_stage_change_and_scenario():
     stages = set()
+    stop_reasons = set()
     faults = set()
 
     for record in RECORDS + PENALTIES_MATCH:
-        if record.payload["message_type"] == "match_snapshot":
-            stages.add(record.payload["stage"])
+        if record.payload["message_type"] == "match_update":
+            stages.add(record.payload["header"]["stage"])
+        if record.payload["message_type"] == "match_stop":
+            stop_reasons.add(record.payload["stop_reason"])
         for fault in record.faults:
             faults.add(fault)
 
-    assert "ended_after_penalties" in stages
-    assert "abandoned" in stages
+    for stage in ("delayed", "interrupted", "ended_after_penalties", "abandoned"):
+        assert stage in stages
+    assert stop_reasons == {"ended", "abandoned"}
     assert faults == {
         "goal_cancelled",
         "card_deleted",
-        "recovery_snapshot",
+        "recovery_update",
         "feed_health",
         "scout_disconnected",
         "sent_after_reconnect",
@@ -104,22 +127,43 @@ def test_generated_messages_cover_every_stage_change_and_scenario():
     }
 
 
-def test_generated_messages_cover_the_new_incident_types():
-    """Substitutions, VAR, penalties in play, shootout kicks and interruptions all reach the feed."""
+def test_generated_messages_cover_every_incident_type(monkeypatch):
+    """Every incident type of the contract reaches the feed (rare events made frequent here), and every such
+    message matches the contract."""
+    monkeypatch.setattr(simulator, "PENALTIES_PER_TEAM", 1.5)
+    monkeypatch.setattr(simulator, "RED_CARDS_PER_TEAM", 1.0)
+    monkeypatch.setattr(simulator, "YELLOW_CARDS_PER_TEAM", 5.0)
+
+    busy_deep_rates = []
+    for event_name, rate_per_90 in simulator.DEEP_EVENT_RATES:
+        if event_name == "woodwork":
+            rate_per_90 = 3.0
+        busy_deep_rates.append((event_name, rate_per_90))
+    monkeypatch.setattr(simulator, "DEEP_EVENT_RATES", tuple(busy_deep_rates))
+
+    busy_records = make_records(fixture_count=4, seed=103, settings=EVERY_SCENARIO)
     incident_types = set()
+
+    for record in busy_records + PENALTIES_MATCH:  # the shootout kicks come from PENALTIES_MATCH
+        payload = record.payload
+        assert schema_errors(payload) == []
+        if payload["message_type"] != "match_update":
+            continue
+        for incident in payload.get("incidents", []):
+            incident_types.add(incident["incident_type"])
+
+    schema_types = VALIDATORS["livegame"].schema["$defs"]["incident"]["properties"]["incident_type"]["enum"]
+    assert incident_types == set(schema_types)
+
+
+def test_interruptions_carry_their_reason():
     interruption_reasons = set()
 
-    for record in RECORDS + PENALTIES_MATCH:
+    for record in RECORDS:
         payload = record.payload
-        if payload["message_type"] != "match_change":
-            continue
-        if "incident" in payload:
-            incident_types.add(payload["incident"]["incident_type"])
-        if payload["change_type"] == "stage" and "interruption_reason" in payload["value"]:
-            interruption_reasons.add(payload["value"]["interruption_reason"])
+        if payload["message_type"] == "match_update" and "interruption_reason" in payload["header"]:
+            interruption_reasons.add(payload["header"]["interruption_reason"])
 
-    for incident_type in ("substitution", "var_review", "var_decision", "penalty_awarded", "shootout_scored"):
-        assert incident_type in incident_types
     assert len(interruption_reasons) >= 2  # the weather of the abandoned match, and a normal interruption
 
 
@@ -134,7 +178,8 @@ def test_event_times_are_utc_iso8601():
 def test_every_invalid_fault_breaks_the_contract(message_type, fault):
     record = None
     for candidate in RECORDS:
-        if candidate.payload["message_type"] == message_type:
+        payload = candidate.payload
+        if payload["message_type"] == message_type or payload.get("feed_type") == message_type:
             record = copy.deepcopy(candidate)
             break
 

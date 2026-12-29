@@ -1,52 +1,53 @@
 """Match simulator: plays football matches second by second and turns them into contract 2.0 messages.
 
+The live-game topic follows the shape of a real live match-data feed (DD-21): one match_update message
+type in three variants, each with a header (stage, clock, bet status, coverage) on every message:
+    full          the whole match state with every incident so far; sent before the match, on every stage
+                  change and on recovery; split into pages when there are many incidents
+    delta         what happened in one second: new incidents and the new totals they changed; a delta
+                  with nothing but the header is a clock tick, an added-time announcement or a stage change
+    delta_update  a correction of an incident sent earlier (the player added later), or its deletion,
+                  with the corrected totals
+Around them: match_list (the day's matches, once), lineup (both squads) and match_stop (the feed ends).
+
 A match, as the feed sends it
 -----------------------------
-    kick-off - 10 min   match_snapshot (pre_match) + lineup (both squads) + odds_change every 2 minutes
-    kick-off            match_snapshot (first_half), now with attendance and the kick-off team
+    before the first match   match_list
+    kick-off - 10 min   full (pre_match) + lineup + odds_change every 2 minutes
+    kick-off            full (first_half) + kick_off incident; a late kick-off is a full (delayed) first
     every second        random events, at realistic rates per 90 minutes. Each one is an incident with its
-                        own ID, match clock (54:12) and entry time, sent with the totals it changed:
-                          goal         bet_stop(goal) -> score change 3 s later -> odds reopen 60 s later
-                                       -> incident_update with scorer, goal type and assist 30-90 s later
-                                       (sometimes VAR reviews it: var_review, then var_decision; an
-                                       overturned goal is deleted)
+                        own ID, match clock (54:12) and entry time, sent in a delta with the totals it changed:
+                          goal         bet_stop(goal) -> delta with the score 3 s later -> odds reopen 60 s
+                                       later -> delta_update with scorer, goal type and assist 30-90 s later
+                                       (VAR sometimes reviews it; an overturned goal is deleted)
                           penalty      bet_stop(penalty) + penalty_awarded -> sometimes a VAR review ->
                                        the kick a minute later: a penalty goal or penalty_missed
-                          red card     bet_stop(red_card) -> red_cards change (a second yellow is a
-                                       yellow_red_card) -> odds reopen 45 s later; VAR sometimes reviews
-                                       a straight red and overturns it
-                          yellow card  yellow_cards change -> incident_update with the player
-                                       (sometimes entered by mistake and deleted a minute later)
-                          corner       corners change
+                          red card     bet_stop(red_card) -> red card (a second yellow is a yellow_red_card)
+                                       -> odds reopen 45 s later; VAR sometimes overturns a straight red
+                          yellow card  yellow card -> delta_update with the player (sometimes deleted)
+                          corner       corner
                           danger       bet_stop(possible_goal) -> odds reopen 20-40 s later, no goal
-    every minute        match_clock change (45:00 is minute 45; 46:00 is 45+1)
-                        deep-coverage matches: team_stats change (shots, dangerous attacks, possession)
-    at 45:00 / 90:00    added_time change: the added minutes announced for the period
+                        deep coverage only: attacks, dangerous attacks, ball safe, shots (on and off target,
+                        blocked, woodwork), free kicks, goal kicks, throw-ins, offsides and injuries, with a
+                        pitch position for shots, free kicks, corners, penalties and goals
+    every minute        a header-only delta (the clock); deep coverage: possession at second 30
+    at 45:00 / 90:00    a header-only delta with the added minutes announced for the period
     55-85 minutes       substitutions, 3 to 5 per team, in 2 or 3 windows (sometimes one at half time)
     once, sometimes     interruption: bet_stop(match_interrupted) -> stage interrupted with a reason
-                        (water break, injury, ...) -> 2-6 minutes later back to play, odds reopen
+                        -> 2-6 minutes later back to play, odds reopen
     every 5-15 s        odds_change while the markets are open
-    45 + added time     match_snapshot (half_time) -> odds_change (half-time markets closed)
-                        -> bet_settlement(half_time); 15-minute break
-    90 + added time     league match, or a knockout match with a winner:
-                          match_snapshot (ended) -> odds_change (all closed) -> bet_settlement(full_time)
-                        knockout match that is level:
-                          match_snapshot (awaiting_extra_time) -> bet_settlement(full_time) for the
-                          90-minute markets -> 2 x 15 minutes of extra time, only to_qualify is offered
-                          -> still level: penalty shootout (every kick, scored or missed, with its
-                          taker) -> bet_settlement(after_penalties)
-
-Every snapshot carries the full match state, including every incident so far that was not deleted, so a
-consumer can always repair its state from the latest snapshot.
+    45 + added time     full (half_time) -> odds_change (half-time markets closed) -> bet_settlement(half_time)
+    90 + added time     full (ended) -> odds_change (all closed) -> bet_settlement(full_time) -> match_stop;
+                        a level knockout match goes to extra time and penalties first
 
 Scenarios (valid data that the pipeline must handle; listed in the record's synthetic-fault header):
-    goal_cancelled        VAR deletes a goal: incident_deleted with the corrected score
+    goal_cancelled        VAR deletes a goal: delta_update with the corrected score
     card_deleted          a yellow card entered by mistake is deleted
-    recovery_snapshot     the feed re-sends a full snapshot in the middle of a half
-    feed_health           bets stop for a feed problem, not for the match; a recovery snapshot follows
-    scout_disconnected    the scout goes offline for 2-5 minutes: bets stop, the changes of that time are
+    recovery_update       the feed re-sends a full update in the middle of a half
+    feed_health           bets stop for a feed problem, not for the match; a recovery full update follows
+    scout_disconnected    the scout goes offline for 2-5 minutes: bets stop, the updates of that time are
                           held back and sent on reconnect (sent_after_reconnect), with their original
-                          match clock and entry time, followed by a full snapshot
+                          match clock and entry time, followed by a full update
     abandoned             the match stops in the second half; every open market is void
 
 Every fixture is simulated on its own; the messages of all fixtures are then sorted by event time, as a
@@ -61,23 +62,29 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from random import Random
 
-from producer.fixture import FixtureState, add_goal, find_incident, last_incident_of, team_goal_rate, total_score
+from producer.fixture import (
+    FixtureState,
+    add_goal,
+    find_incident,
+    last_incident_of,
+    other_side,
+    team_goal_rate,
+    total_score,
+)
 from producer.messages import (
-    added_time_body,
+    STATS_OF_INCIDENT,
+    add_to_delta,
     bet_stop_body,
-    clock_change_body,
-    incident_change_body,
-    incident_deleted_body,
-    incident_update_body,
+    correction_body,
+    full_update_pages,
+    header_body,
     lineup_body,
+    match_list_body,
+    match_stop_body,
     new_incident,
     odds_change_body,
     remove_incident,
-    scout_connection_body,
     settlement_body,
-    snapshot_body,
-    stage_change_body,
-    team_stats_body,
     time_text,
 )
 from producer.players import (
@@ -101,6 +108,7 @@ from producer.records import OutgoingRecord
 SCHEMA_VERSION = "2.0"
 LEAGUE_COMPETITION = "Synthetic Premier Division"
 CUP_COMPETITION = "Synthetic Cup"
+MATCH_LIST_KEY = "match_list"  # Kafka key of the match_list message, which belongs to no single fixture
 
 # Periods: stage while playing, minute the period starts at, and its length in minutes.
 PERIODS = {
@@ -115,6 +123,7 @@ ALL_SCOPES = ("first_half", "regular_time", "whole_match")
 
 PRE_MATCH_MINUTES = 10
 PRE_MATCH_ODDS_EVERY_SECONDS = 120
+KICK_OFF_DELAY_SECONDS = (300, 900)  # a late kick-off is 5 to 15 minutes late
 HALF_TIME_BREAK_MINUTES = 15
 EXTRA_TIME_BREAK_MINUTES = 5
 EXTRA_TIME_HALF_TIME_MINUTES = 1
@@ -124,7 +133,7 @@ MATCH_MINUTES_ESTIMATE = 130  # pre-match + both halves + break, used to place a
 
 ODDS_INTERVAL_SECONDS = (5, 15)  # an odds_change every 5 to 15 seconds while markets are open
 CALM_END_SECONDS = 150  # no new events in the last 150 seconds of a period, so every reaction finishes in it
-TEAM_STATS_SECOND = 30  # deep coverage: a team_stats change at second 30 of every minute
+POSSESSION_SECOND = 30  # deep coverage: possession is sent at second 30 of every minute
 
 # Events per team per 90 minutes. Goal rates differ per fixture (team strength) and are drawn below.
 HOME_GOAL_RATE_RANGE = (1.2, 2.0)  # a bit above the 2.7 goals per match we want, because play
@@ -138,11 +147,35 @@ AWAY_CORNERS = 4.5
 POSSIBLE_GOAL_ALARMS_PER_TEAM = 2.0  # dangerous attacks that stop bets without a goal
 SECONDS_PER_90_MINUTES = 5400
 
-# Deep coverage only: counted, not sent as incidents. Goals also count as shots on target.
-SHOTS_ON_TARGET_PER_TEAM = 3.2
-SHOTS_OFF_TARGET_PER_TEAM = 5.5
-DANGEROUS_ATTACKS_PER_TEAM = 45.0
+# Deep coverage only: the high-frequency events, per team per 90 minutes, in the order they are rolled.
+DEEP_EVENT_RATES = (
+    ("attack", 50.0),
+    ("dangerous_attack", 45.0),
+    ("ball_safe", 40.0),
+    ("shot_on_target", 3.2),
+    ("shot_off_target", 5.0),
+    ("woodwork", 0.3),
+    ("shot_blocked", 3.5),
+    ("free_kick", 11.0),
+    ("goal_kick", 8.0),
+    ("throw_in", 22.0),
+    ("offside", 2.0),
+    ("injury", 1.0),
+)
 POSSESSION_SWING = 3  # possession moves up to 3 points around the team's usual share every minute
+
+# Incident types that carry a pitch position (deep coverage only).
+POSITIONED_TYPES = (
+    "goal",
+    "shot_on_target",
+    "shot_off_target",
+    "woodwork",
+    "shot_blocked",
+    "free_kick",
+    "corner",
+    "penalty_awarded",
+)
+PENALTY_SPOT_X = 89  # the penalty spot, seen from the team attacking towards x = 100
 
 # Goal details, added with the scorer.
 OWN_GOAL_CHANCE = 0.04
@@ -196,7 +229,7 @@ SUBSTITUTION_SECONDS = (10 * 60, 40 * 60)  # second-half seconds: minute 55 to 8
 HALF_TIME_SUBSTITUTION_CHANCE = 0.3
 EXTRA_TIME_SUBSTITUTION_CHANCE = 0.5
 
-# Match context.
+# Match context and coverage.
 WEATHER_OPTIONS = ("good", "medium", "bad", "indoor")
 WEATHER_WEIGHTS = (60, 25, 10, 5)
 PITCH_OPTIONS = ("good", "medium", "bad")
@@ -204,6 +237,12 @@ PITCH_WEIGHTS = (70, 22, 8)
 ATTENDANCE_RANGE = (4000, 60000)
 INTERRUPTION_REASONS = ("water_break", "injury", "weather", "crowd_trouble", "technical", "other")
 INTERRUPTION_WEIGHTS = (30, 35, 10, 10, 10, 5)
+TV_COVERAGE_CHANCE = 0.4  # a basic match is covered from a TV picture this often; deep matches from the venue
+UNCONFIRMED_COVERAGE_CHANCE = 0.2  # share of matches whose coverage is confirmed only at kick-off
+VENUE_LATENCY_OPTIONS = ("low", "moderate")
+VENUE_LATENCY_WEIGHTS = (80, 20)
+TV_LATENCY_OPTIONS = ("moderate", "high", "very_high")
+TV_LATENCY_WEIGHTS = (50, 40, 10)
 
 # Which VAR subject belongs to each incident type that VAR can review.
 VAR_SUBJECT_OF = {"goal": "goal", "red_card": "red_card", "penalty_awarded": "penalty"}
@@ -233,11 +272,13 @@ class SimulationSettings:
     """Share of fixtures (or goals, or cards) that get each scenario."""
 
     knockout_rate: float = 0.5  # share of fixtures that are cup matches (extra time and penalties possible)
-    deep_coverage_rate: float = 0.5  # share of fixtures with deep coverage (shots, attacks, possession)
+    deep_coverage_rate: float = 0.5  # share of fixtures with deep coverage (attacks, shots, set pieces, possession)
+    var_rate: float = 0.8  # share of fixtures with a video referee
+    delay_rate: float = 0.1  # share of fixtures that kick off 5 to 15 minutes late
     interruption_rate: float = 0.15  # share of fixtures with a temporary interruption
-    goal_cancel_rate: float = 0.05  # share of goals deleted by VAR
+    goal_cancel_rate: float = 0.05  # share of goals deleted by VAR (in matches with VAR)
     card_delete_rate: float = 0.03  # share of yellow cards entered by mistake and deleted
-    recovery_rate: float = 0.0  # share of fixtures that get a recovery snapshot
+    recovery_rate: float = 0.0  # share of fixtures that get a recovery full update
     feed_health_rate: float = 0.0  # share of fixtures that get a feed-health bet stop
     scout_disconnect_rate: float = 0.0  # share of fixtures whose scout goes offline for a few minutes
     abandon_rate: float = 0.0  # share of fixtures abandoned in the second half
@@ -316,6 +357,25 @@ def starting_possession(fixture: FixtureState) -> int:
     return share
 
 
+def draw_coverage(rng: Random, settings: SimulationSettings, fixture: FixtureState) -> None:
+    """How the match is covered: level, from where, expected latency, VAR, and whether it is confirmed."""
+    if rng.random() < settings.deep_coverage_rate:
+        fixture.coverage_level = "deep"
+
+    # Deep coverage needs a scout at the venue; a basic match is sometimes followed on a TV picture.
+    if fixture.coverage_level == "basic" and rng.random() < TV_COVERAGE_CHANCE:
+        fixture.covered_from = "tv"
+        fixture.expected_latency = rng.choices(TV_LATENCY_OPTIONS, weights=TV_LATENCY_WEIGHTS)[0]
+    else:
+        fixture.covered_from = "venue"
+        fixture.expected_latency = rng.choices(VENUE_LATENCY_OPTIONS, weights=VENUE_LATENCY_WEIGHTS)[0]
+
+    if rng.random() < UNCONFIRMED_COVERAGE_CHANCE:
+        fixture.coverage_status = "unconfirmed"
+
+    fixture.var_available = rng.random() < settings.var_rate
+
+
 def create_fixtures(
     fixture_count: int,
     start_time: datetime,
@@ -323,7 +383,7 @@ def create_fixtures(
     settings: SimulationSettings,
     fixture_prefix: str = "fixture",
 ) -> list[FixtureState]:
-    """Create the matches. All of them kick off PRE_MATCH_MINUTES after start_time."""
+    """Create the matches. All of them are scheduled to kick off PRE_MATCH_MINUTES after start_time."""
     kick_off = start_time + timedelta(minutes=PRE_MATCH_MINUTES)
     fixtures = []
 
@@ -366,12 +426,14 @@ def create_fixtures(
             extra_seconds=extra_seconds,
         )
 
-        if rng.random() < settings.deep_coverage_rate:
-            fixture.coverage_level = "deep"
+        draw_coverage(rng, settings, fixture)
         fixture.weather = rng.choices(WEATHER_OPTIONS, weights=WEATHER_WEIGHTS)[0]
         fixture.pitch_condition = rng.choices(PITCH_OPTIONS, weights=PITCH_WEIGHTS)[0]
         fixture.attendance = rng.randint(ATTENDANCE_RANGE[0], ATTENDANCE_RANGE[1])
         fixture.kick_off_side = rng.choice(("home", "away"))
+
+        if rng.random() < settings.delay_rate:
+            fixture.kick_off_delay_seconds = rng.randint(KICK_OFF_DELAY_SECONDS[0], KICK_OFF_DELAY_SECONDS[1])
 
         fixture.squads = {
             "home": create_squad(TEAM_NAMES[home_index], home_index + 1),
@@ -425,12 +487,26 @@ def new_event_id(rng: Random) -> str:
     return str(uuid.UUID(int=rng.getrandbits(128), version=4))
 
 
-def send(context: SimulationContext, fixture: FixtureState, event_type: str, message_type: str, body: dict):
+def send(
+    context: SimulationContext,
+    fixture: FixtureState,
+    event_type: str,
+    message_type: str,
+    body: dict,
+    at: datetime | None = None,
+) -> OutgoingRecord:
     """Add the envelope to a message body and store the message as an outgoing record of the fixture.
 
-    Messages sent at the same moment are spaced 1 millisecond apart, so event time always moves forward.
+    A delta still being collected goes out first, so messages always leave in the order things happened.
+    `at` is the event time (default: now). Messages sent at the same moment are spaced 1 millisecond
+    apart, so event time always moves forward.
     """
-    event_time = fixture.current_time
+    flush_delta(context, fixture)
+
+    if at is None:
+        event_time = fixture.current_time
+    else:
+        event_time = at
 
     if fixture.last_event_time is not None and event_time <= fixture.last_event_time:
         event_time = fixture.last_event_time + timedelta(milliseconds=1)
@@ -463,31 +539,139 @@ def send(context: SimulationContext, fixture: FixtureState, event_type: str, mes
     return record
 
 
-def send_snapshot(context: SimulationContext, fixture: FixtureState, snapshot_reason: str) -> OutgoingRecord:
-    # Example: send_snapshot(context, fixture, "stage_change") stores and returns a match_snapshot record
-    return send(context, fixture, "livegame", "match_snapshot", snapshot_body(fixture, snapshot_reason))
+def send_update(
+    context: SimulationContext,
+    fixture: FixtureState,
+    feed_type: str,
+    body: dict,
+    tags: list[str] | tuple[str, ...] = (),
+    at: datetime | None = None,
+) -> OutgoingRecord:
+    """Send a match_update (delta or delta_update) with the current header, plus scenario tags."""
+    update = {"feed_type": feed_type, "header": header_body(fixture)}
 
+    for field_name in body:
+        update[field_name] = body[field_name]
 
-def send_change(context: SimulationContext, fixture: FixtureState, body: dict, tags: tuple[str, ...] = ()) -> None:
-    """Send a match change, with optional scenario tags for the synthetic-fault header.
-
-    While the scout is offline, nothing reaches the feed: clock and team-stats changes are dropped (the
-    reconnect snapshot has them), every other change is held back and sent on reconnect.
-    """
-    if not fixture.scout_connected and body["change_type"] != "scout_connection":
-        if body["change_type"] not in ("match_clock", "team_stats"):
-            fixture.held_changes.append((body, tags))
-        return
-
-    record = send(context, fixture, "livegame", "match_change", body)
+    record = send(context, fixture, "livegame", "match_update", update, at)
 
     for tag in tags:
         record.faults.append(tag)
 
+    # Example: a match_update record with feed_type "delta" and one new corner incident
+    return record
+
+
+def send_full(
+    context: SimulationContext, fixture: FixtureState, update_reason: str, tags: tuple[str, ...] = ()
+) -> list[OutgoingRecord]:
+    """Send the full match state, in as many pages as it needs. Returns the records of the pages."""
+    records = []
+
+    for page in full_update_pages(fixture, update_reason):
+        record = send(context, fixture, "livegame", "match_update", page)
+        for tag in tags:
+            record.faults.append(tag)
+        records.append(record)
+
+    # Example: send_full(context, fixture, "stage_change") returns one record for a basic match
+    return records
+
+
+def queue_delta(
+    context: SimulationContext,
+    fixture: FixtureState,
+    incident: dict | None = None,
+    stat_names: tuple[str, ...] = (),
+    with_score: bool = False,
+    with_penalty_score: bool = False,
+    tags: tuple[str, ...] = (),
+) -> None:
+    """Add something that happened now to the delta of this second (started if needed).
+
+    Called with nothing, it makes sure a header-only delta goes out: a clock tick, an added-time
+    announcement or a stage change, which the header shows.
+    """
+    if fixture.pending_delta is not None and fixture.pending_time != fixture.current_time:
+        flush_delta(context, fixture)  # a new second: the delta of the earlier second goes out first
+
+    if fixture.pending_delta is None:
+        fixture.pending_delta = {}
+        fixture.pending_tags = []
+        fixture.pending_time = fixture.current_time
+
+    add_to_delta(fixture.pending_delta, fixture, incident, stat_names, with_score, with_penalty_score)
+
+    for tag in tags:
+        if tag not in fixture.pending_tags:
+            fixture.pending_tags.append(tag)
+
+
+def flush_delta(context: SimulationContext, fixture: FixtureState) -> None:
+    """Send the delta collected for the current second, if there is one.
+
+    While the scout is offline nothing reaches the feed: a delta with incidents is held back and sent on
+    reconnect; a delta without incidents (clock, possession) is dropped, the reconnect full update has it.
+    """
+    if fixture.pending_delta is None:
+        return
+
+    body = fixture.pending_delta
+    tags = fixture.pending_tags
+    collected_at = fixture.pending_time
+    fixture.pending_delta = None
+    fixture.pending_tags = []
+    fixture.pending_time = None
+
+    if not fixture.scout_connected:
+        if "incidents" in body:
+            fixture.held_updates.append(("delta", body, tags))
+        return
+
+    send_update(context, fixture, "delta", body, tags, collected_at)
+
+
+def send_correction(context: SimulationContext, fixture: FixtureState, body: dict, tags: tuple[str, ...] = ()):
+    """Send a delta_update (an incident corrected or deleted); held back while the scout is offline."""
+    flush_delta(context, fixture)
+
+    if not fixture.scout_connected:
+        fixture.held_updates.append(("delta_update", body, list(tags)))
+        return
+
+    send_update(context, fixture, "delta_update", body, tags)
+
+
+def send_header_update(context: SimulationContext, fixture: FixtureState) -> None:
+    """Send a header-only delta at once, e.g. for a stage change during play."""
+    queue_delta(context, fixture)
+    flush_delta(context, fixture)
+
+
+def count_incident(fixture: FixtureState, incident: dict, change: int) -> None:
+    """Add an incident to the statistics it counts for (change 1), or take it off again (change -1).
+
+    A shot on target counts as a save for the goalkeeper of the other team.
+    """
+    incident_type = incident["incident_type"]
+    side = incident["side"]
+
+    for stat_name in STATS_OF_INCIDENT.get(incident_type, ()):
+        if stat_name == "goalkeeper_saves":
+            stat_side = other_side(side)
+        else:
+            stat_side = side
+        fixture.stats[stat_name][stat_side] = fixture.stats[stat_name][stat_side] + change
+
 
 def send_incident(context: SimulationContext, fixture: FixtureState, incident: dict, tags: tuple[str, ...] = ()):
-    """Send the change a new incident causes (its totals, or incident_added)."""
-    send_change(context, fixture, incident_change_body(fixture, incident), tags)
+    """Count a new incident and add it, with the totals it changed, to the delta of this second."""
+    count_incident(fixture, incident, 1)
+    incident_type = incident["incident_type"]
+    stat_names = STATS_OF_INCIDENT.get(incident_type, ())
+    changes_score = incident_type == "goal"
+    changes_penalty_score = incident_type == "shootout_scored"
+    queue_delta(context, fixture, incident, stat_names, changes_score, changes_penalty_score, tags)
 
 
 def send_odds(context: SimulationContext, fixture: FixtureState, closing_scopes: tuple[str, ...] = ()):
@@ -532,6 +716,42 @@ def move_clock(fixture: FixtureState, minutes: int) -> None:
     fixture.current_time = fixture.current_time + timedelta(minutes=minutes)
 
 
+# --- Pitch positions ---------------------------------------------------------------------------------
+
+
+def pitch_position(rng: Random, incident_type: str, side: str) -> dict:
+    """Where on the pitch an incident happened: x 0-100 from the home goal line to the away goal line,
+    y 0-100 from one touchline to the other. The home team attacks towards x = 100."""
+    y = rng.randint(20, 80)
+
+    if incident_type == "corner":
+        x = 100
+        y = rng.choice((0, 100))
+    elif incident_type == "penalty_awarded":
+        x = PENALTY_SPOT_X
+        y = 50
+    elif incident_type == "free_kick":
+        x = rng.randint(30, 85)
+        y = rng.randint(5, 95)
+    elif incident_type == "goal":
+        x = rng.randint(82, 97)
+        y = rng.randint(30, 70)
+    else:
+        x = rng.randint(68, 96)  # shots
+
+    if side == "away":
+        x = 100 - x  # the away team attacks the other way
+
+    # Example: pitch_position(rng, "shot_on_target", "home") returns {"x": 84, "y": 41}
+    return {"x": x, "y": y}
+
+
+def add_position(context: SimulationContext, fixture: FixtureState, incident: dict) -> None:
+    """Deep coverage only: add the pitch position to an incident type that has one."""
+    if fixture.coverage_level == "deep" and incident["incident_type"] in POSITIONED_TYPES:
+        incident["position"] = pitch_position(context.rng, incident["incident_type"], incident["side"])
+
+
 # --- Playing a period, second by second --------------------------------------------------------------
 
 
@@ -543,12 +763,21 @@ def period_seconds(fixture: FixtureState, period: int) -> int:
     return (length + fixture.stoppage_minutes[period - 1]) * 60 + fixture.extra_seconds[period - 1]
 
 
+def kick_off_side_of(fixture: FixtureState, period: int) -> str:
+    """The team that kicks off a period: the kick-off team in periods 1 and 3, the other team in 2 and 4."""
+    if period in (1, 3):
+        # Example: kick_off_side_of(fixture, 1) returns "away" when the away team kicked off the match
+        return fixture.kick_off_side
+    return other_side(fixture.kick_off_side)
+
+
 def start_period(context: SimulationContext, fixture: FixtureState, period: int) -> None:
-    """Kick off a period: new stage, a fresh period score, open markets and a snapshot."""
+    """Kick off a period: new stage, a fresh period score, open markets, a full update and the kick-off."""
     stage = PERIODS[period][0]
     start_minute = PERIODS[period][1]
 
     fixture.stage = stage
+    fixture.coverage_status = "confirmed"  # the scout is there by kick-off
     fixture.match_minute = start_minute
     fixture.stoppage_minute = 0
     fixture.added_minutes = None
@@ -556,7 +785,10 @@ def start_period(context: SimulationContext, fixture: FixtureState, period: int)
     fixture.seconds_left_in_period = period_seconds(fixture, period)
     fixture.period_scores.append({"period": period, "home": 0, "away": 0})
     fixture.markets_open = True
-    send_snapshot(context, fixture, "stage_change")
+    send_full(context, fixture, "stage_change")
+
+    send_incident(context, fixture, new_incident(fixture, "kick_off", kick_off_side_of(fixture, period)))
+    flush_delta(context, fixture)
 
 
 def update_clock(fixture: FixtureState, start_minute: int, length: int, second: int) -> None:
@@ -613,6 +845,12 @@ def random_delay(context: SimulationContext, delay_range: tuple[int, int]) -> in
     return context.rng.randint(delay_range[0], delay_range[1])
 
 
+def send_dangerous_attack(context: SimulationContext, fixture: FixtureState, side: str) -> None:
+    """Deep coverage only: the dangerous attack that leads to a goal or a goal alarm is an incident too."""
+    if fixture.coverage_level == "deep":
+        send_incident(context, fixture, new_incident(fixture, "dangerous_attack", side))
+
+
 def start_red_card(context: SimulationContext, fixture: FixtureState, pending: dict, second: int, side: str) -> int:
     """Bets stop for a red card; the card follows 2 seconds later. Returns how many seconds play stops."""
     send_bet_stop(context, fixture, "red_card")
@@ -626,7 +864,7 @@ def start_red_card(context: SimulationContext, fixture: FixtureState, pending: d
 
     plan(pending, second + RED_CARD_CHANGE_DELAY, "red_card", side)
 
-    if context.rng.random() < RED_CARD_VAR_CHANCE:
+    if fixture.var_available and context.rng.random() < RED_CARD_VAR_CHANCE:
         plan(pending, second + RED_CARD_VAR_REVIEW_DELAY, "var_review", "red_card-" + side)
         if context.rng.random() < RED_CARD_OVERTURN_CHANCE:
             plan(pending, second + RED_CARD_VAR_DECISION_DELAY, "overturn_red_card", side)
@@ -648,11 +886,12 @@ def start_penalty(context: SimulationContext, fixture: FixtureState, pending: di
         incident["penalty_reason"] = "handball"
     else:
         incident["penalty_reason"] = "foul"
+    add_position(context, fixture, incident)
     send_incident(context, fixture, incident)
 
     kick_delay = PENALTY_KICK_DELAY
 
-    if context.rng.random() < PENALTY_VAR_CHANCE:
+    if fixture.var_available and context.rng.random() < PENALTY_VAR_CHANCE:
         plan(pending, second + PENALTY_VAR_REVIEW_DELAY, "var_review", "penalty_awarded-" + side)
 
         if context.rng.random() < PENALTY_OVERTURN_CHANCE:
@@ -678,9 +917,9 @@ def start_penalty(context: SimulationContext, fixture: FixtureState, pending: di
 def start_goal(context: SimulationContext, fixture: FixtureState, pending: dict, second: int, side: str) -> int:
     """Bets stop at once, the score follows a few seconds later; VAR sometimes reviews the goal."""
     send_bet_stop(context, fixture, "goal")
-    fixture.dangerous_attacks[side] = fixture.dangerous_attacks[side] + 1
+    send_dangerous_attack(context, fixture, side)
 
-    if context.rng.random() < context.settings.goal_cancel_rate:
+    if fixture.var_available and context.rng.random() < context.settings.goal_cancel_rate:
         plan(pending, second + SCORE_CHANGE_DELAY, "goal_to_cancel", side)
         plan(pending, second + VAR_REVIEW_DELAY, "var_review", "goal-" + side)
         plan(pending, second + CANCEL_GOAL_DELAY, "cancel_goal", side)
@@ -689,7 +928,7 @@ def start_goal(context: SimulationContext, fixture: FixtureState, pending: dict,
 
     plan(pending, second + SCORE_CHANGE_DELAY, "goal", side)
 
-    if context.rng.random() < VAR_CHECK_CHANCE:
+    if fixture.var_available and context.rng.random() < VAR_CHECK_CHANCE:
         plan(pending, second + VAR_REVIEW_DELAY, "var_review", "goal-" + side)
         plan(pending, second + VAR_CONFIRM_DELAY, "var_confirmed", side)
         plan(pending, second + REOPEN_AFTER_VAR_CHECK, "reopen", side)
@@ -705,8 +944,9 @@ def start_random_event(
 ) -> int:
     """Send the first message of an event and plan the ones that follow. Returns how many seconds play stops."""
     if event_name == "corner":
-        fixture.corners[side] = fixture.corners[side] + 1
-        send_incident(context, fixture, new_incident(fixture, "corner", side))
+        incident = new_incident(fixture, "corner", side)
+        add_position(context, fixture, incident)
+        send_incident(context, fixture, incident)
         # Example: a corner does not stop play, so this returns 0
         return 0
 
@@ -715,7 +955,6 @@ def start_random_event(
         if player is None:
             return 0  # everybody on the pitch is already booked
 
-        fixture.yellow_cards[side] = fixture.yellow_cards[side] + 1
         fixture.booked[side].append(player["player_id"])
         incident = new_incident(fixture, "yellow_card", side)
         fixture.hidden_details[incident["incident_id"]] = {"player": player}
@@ -728,9 +967,9 @@ def start_random_event(
         return 0
 
     if event_name == "possible_goal":
-        fixture.dangerous_attacks[side] = fixture.dangerous_attacks[side] + 1
         stop_seconds = random_delay(context, REOPEN_AFTER_ALARM)
         send_bet_stop(context, fixture, "possible_goal")
+        send_dangerous_attack(context, fixture, side)
         plan(pending, second + stop_seconds, "reopen", side)
         return stop_seconds
 
@@ -786,16 +1025,27 @@ def add_player(context: SimulationContext, fixture: FixtureState, incident_id: s
     if "assist" in details:
         incident["assist"] = player_ref(details["assist"])
 
-    send_change(context, fixture, incident_update_body(incident))
+    send_correction(context, fixture, correction_body(fixture, corrected=incident))
 
 
-def score_goal(fixture: FixtureState, side: str) -> dict:
-    """Add a goal to the score and create its incident."""
+def score_goal(context: SimulationContext, fixture: FixtureState, side: str) -> dict:
+    """Add a goal to the score and create its incident (send it with send_incident)."""
     add_goal(fixture, side, 1)
-    fixture.shots_on_target[side] = fixture.shots_on_target[side] + 1
+    incident = new_incident(fixture, "goal", side)
+    add_position(context, fixture, incident)
 
     # Example: {"incident_id": "fixture-0001-inc-0007", "incident_type": "goal", "side": "home", ...}
-    return new_incident(fixture, "goal", side)
+    return incident
+
+
+def delete_incident(context: SimulationContext, fixture: FixtureState, incident: dict, tags: tuple[str, ...] = ()):
+    """Take an incident back: off the statistics (and the score), out of the live list, then a correction."""
+    if incident["incident_type"] == "goal":
+        add_goal(fixture, incident["side"], -1)
+
+    count_incident(fixture, incident, -1)
+    remove_incident(fixture, incident)
+    send_correction(context, fixture, correction_body(fixture, deleted=incident), tags)
 
 
 def start_var_review(context: SimulationContext, fixture: FixtureState, detail: str) -> None:
@@ -843,24 +1093,18 @@ def carry_out_var_and_penalty(
     elif action == "cancel_goal":
         goal = send_var_decision(context, fixture, "overturned")
         if goal is not None:
-            add_goal(fixture, goal["side"], -1)
-            fixture.shots_on_target[goal["side"]] = fixture.shots_on_target[goal["side"]] - 1
-            remove_incident(fixture, goal)
-            send_change(context, fixture, incident_deleted_body(fixture, goal), ("goal_cancelled",))
+            delete_incident(context, fixture, goal, ("goal_cancelled",))
 
     elif action == "overturn_red_card":
         red_card = send_var_decision(context, fixture, "overturned")
         if red_card is not None:
-            fixture.red_cards[red_card["side"]] = fixture.red_cards[red_card["side"]] - 1
             bring_back(fixture, red_card["side"], fixture.hidden_details[red_card["incident_id"]]["player"])
-            remove_incident(fixture, red_card)
-            send_change(context, fixture, incident_deleted_body(fixture, red_card))
+            delete_incident(context, fixture, red_card)
 
     elif action == "overturn_penalty":
         penalty = send_var_decision(context, fixture, "overturned")
         if penalty is not None:
-            remove_incident(fixture, penalty)
-            send_change(context, fixture, incident_deleted_body(fixture, penalty))
+            delete_incident(context, fixture, penalty)
 
     elif action == "red_card" or action == "yellow_red_card":
         booked = booked_players_on_pitch(fixture, detail)
@@ -870,7 +1114,6 @@ def carry_out_var_and_penalty(
             action = "red_card"
             player = choose_weighted(context.rng, fixture.on_pitch[detail], CARD_WEIGHTS)
 
-        fixture.red_cards[detail] = fixture.red_cards[detail] + 1
         send_off(fixture, detail, player)
         incident = new_incident(fixture, action, detail)
         fixture.hidden_details[incident["incident_id"]] = {"player": player}
@@ -882,13 +1125,14 @@ def carry_out_var_and_penalty(
         send_incident(context, fixture, incident)
 
     elif action == "penalty_goal":
-        incident = score_goal(fixture, detail)
+        incident = score_goal(context, fixture, detail)
         incident["player"] = player_ref(choose_scorer(context.rng, fixture, detail))
         incident["goal_type"] = "penalty"
+        if "position" in incident:
+            incident["position"] = pitch_position(context.rng, "penalty_awarded", detail)  # from the spot
         send_incident(context, fixture, incident)
 
     elif action == "penalty_missed":
-        fixture.shots_off_target[detail] = fixture.shots_off_target[detail] + 1
         incident = new_incident(fixture, "penalty_missed", detail)
         incident["player"] = player_ref(choose_scorer(context.rng, fixture, detail))
         send_incident(context, fixture, incident)
@@ -897,7 +1141,7 @@ def carry_out_var_and_penalty(
 def carry_out(context: SimulationContext, fixture: FixtureState, pending: dict, second: int, action: str, detail: str):
     """Carry out one planned action. Returns True when the markets were reopened."""
     if action == "goal" or action == "goal_to_cancel":
-        incident = score_goal(fixture, detail)
+        incident = score_goal(context, fixture, detail)
         fixture.hidden_details[incident["incident_id"]] = goal_details(context, fixture, detail)
         send_incident(context, fixture, incident)
         if action == "goal":
@@ -908,11 +1152,8 @@ def carry_out(context: SimulationContext, fixture: FixtureState, pending: dict, 
 
     elif action == "delete_card":
         incident = find_incident(fixture, detail)
-        side = incident["side"]
-        fixture.yellow_cards[side] = fixture.yellow_cards[side] - 1
-        fixture.booked[side].remove(fixture.hidden_details[detail]["player"]["player_id"])
-        remove_incident(fixture, incident)
-        send_change(context, fixture, incident_deleted_body(fixture, incident), ("card_deleted",))
+        fixture.booked[incident["side"]].remove(fixture.hidden_details[detail]["player"]["player_id"])
+        delete_incident(context, fixture, incident, ("card_deleted",))
 
     elif action == "substitution":
         players = substitute(context.rng, fixture, detail)
@@ -925,7 +1166,7 @@ def carry_out(context: SimulationContext, fixture: FixtureState, pending: dict, 
     elif action == "feed_restored":
         fixture.feed_problem = False
         if fixture.scout_connected:
-            send_snapshot(context, fixture, "recovery")
+            send_full(context, fixture, "recovery")
         # Example: the feed is healthy again, so the markets reopen with fresh prices
         return reopen_markets(context, fixture)
 
@@ -952,22 +1193,21 @@ def roll_random_event(context: SimulationContext, fixture: FixtureState, pending
     return 0
 
 
-def roll_deep_stats(context: SimulationContext, fixture: FixtureState) -> None:
-    """Deep coverage: count shots and dangerous attacks (no messages; team_stats sends the totals)."""
+def roll_deep_events(context: SimulationContext, fixture: FixtureState) -> None:
+    """Deep coverage: the high-frequency events of open play (attacks, shots, set pieces, ...)."""
     for side in ("home", "away"):
-        if context.rng.random() < SHOTS_ON_TARGET_PER_TEAM / SECONDS_PER_90_MINUTES:
-            fixture.shots_on_target[side] = fixture.shots_on_target[side] + 1
-        if context.rng.random() < SHOTS_OFF_TARGET_PER_TEAM / SECONDS_PER_90_MINUTES:
-            fixture.shots_off_target[side] = fixture.shots_off_target[side] + 1
-        if context.rng.random() < DANGEROUS_ATTACKS_PER_TEAM / SECONDS_PER_90_MINUTES:
-            fixture.dangerous_attacks[side] = fixture.dangerous_attacks[side] + 1
+        for event_name, rate_per_90 in DEEP_EVENT_RATES:
+            if context.rng.random() < rate_per_90 / SECONDS_PER_90_MINUTES:
+                incident = new_incident(fixture, event_name, side)
+                add_position(context, fixture, incident)
+                send_incident(context, fixture, incident)
 
 
-def send_team_stats(context: SimulationContext, fixture: FixtureState) -> None:
-    """Deep coverage: possession moves a little, then the current totals are sent."""
+def move_possession(context: SimulationContext, fixture: FixtureState) -> None:
+    """Deep coverage: possession moves a little around the home team's usual share, then it is sent."""
     home_share = starting_possession(fixture) + context.rng.randint(-POSSESSION_SWING, POSSESSION_SWING)
     fixture.possession = {"home": home_share, "away": 100 - home_share}
-    send_change(context, fixture, team_stats_body(fixture))
+    queue_delta(context, fixture, None, ("possession",))
 
 
 def next_odds_delay(context: SimulationContext) -> int:
@@ -984,26 +1224,28 @@ def start_feed_problem(context: SimulationContext, fixture: FixtureState, pendin
 
 
 def disconnect_scout(context: SimulationContext, fixture: FixtureState) -> None:
-    """The scout loses the connection: the feed says so, bets stop, and changes are held from now on."""
-    record = send(context, fixture, "livegame", "match_change", scout_connection_body(False))
-    record.faults.append("scout_disconnected")
-    send_bet_stop(context, fixture, "feed_health")
+    """The scout loses the connection: bets stop at once, and the header says the scout is offline.
+    From now on, updates are held back."""
+    flush_delta(context, fixture)
     fixture.scout_connected = False
+    send_bet_stop(context, fixture, "feed_health")
+    send_update(context, fixture, "delta", {}, ("scout_disconnected",))
 
 
 def reconnect_scout(context: SimulationContext, fixture: FixtureState) -> bool:
-    """The scout is back: the held changes go out now (with their original match clock and entry time),
-    then a full snapshot, then the markets reopen. Returns True when the markets were reopened."""
+    """The scout is back: the held updates go out now (with their original match clock and entry time),
+    then a full update, then the markets reopen. Returns True when the markets were reopened."""
+    flush_delta(context, fixture)  # what was collected this second while still offline is held or dropped
     fixture.scout_connected = True
-    send_change(context, fixture, scout_connection_body(True))
+    send_update(context, fixture, "delta", {})
 
-    for body, tags in fixture.held_changes:
+    for feed_type, body, tags in fixture.held_updates:
         all_tags = list(tags)
         all_tags.append("sent_after_reconnect")
-        send_change(context, fixture, body, tuple(all_tags))
+        send_update(context, fixture, feed_type, body, all_tags)
 
-    fixture.held_changes = []
-    send_snapshot(context, fixture, "recovery")
+    fixture.held_updates = []
+    send_full(context, fixture, "recovery")
 
     # Example: returns True, unless a feed-health problem is still going on
     return reopen_markets(context, fixture)
@@ -1013,11 +1255,11 @@ def interrupt_play(context: SimulationContext, fixture: FixtureState, period: in
     """Play stops for a few minutes (the match clock stops too), then goes on. Returns True if reopened."""
     send_bet_stop(context, fixture, "match_interrupted")
     fixture.stage = "interrupted"
-    send_change(context, fixture, stage_change_body("interrupted", fixture.interruption_reason))
+    send_header_update(context, fixture)
 
     fixture.current_time = fixture.current_time + timedelta(seconds=fixture.interruption_seconds)
     fixture.stage = PERIODS[period][0]
-    send_change(context, fixture, stage_change_body(fixture.stage))
+    send_header_update(context, fixture)
 
     # Example: after a 4-minute water break the markets reopen, so this returns True
     return reopen_markets(context, fixture)
@@ -1064,14 +1306,14 @@ def play_period(context: SimulationContext, fixture: FixtureState, period: int) 
 
         if second % 60 == 0:
             update_clock(fixture, start_minute, length, second)
-            send_change(context, fixture, clock_change_body(fixture))
+            queue_delta(context, fixture)  # the clock tick: the header carries the new minute
 
         if second == length * 60 and announced > 0:
             fixture.added_minutes = announced
-            send_change(context, fixture, added_time_body(announced))
+            queue_delta(context, fixture)  # the header now carries the added minutes
 
-        if is_deep and second % 60 == TEAM_STATS_SECOND:
-            send_team_stats(context, fixture)
+        if is_deep and second % 60 == POSSESSION_SECOND:
+            move_possession(context, fixture)
 
         if period == fixture.disconnect_period and second == fixture.disconnect_second:
             disconnect_scout(context, fixture)
@@ -1095,8 +1337,7 @@ def play_period(context: SimulationContext, fixture: FixtureState, period: int) 
 
         is_recovery_moment = period == fixture.recovery_period and second == fixture.recovery_second
         if is_recovery_moment and fixture.scout_connected:
-            record = send_snapshot(context, fixture, "recovery")
-            record.faults.append("recovery_snapshot")
+            send_full(context, fixture, "recovery", ("recovery_update",))
 
         if interruption_pending and second >= fixture.interruption_second:
             if can_interrupt(fixture, second, play_stopped_until, last_event_second):
@@ -1110,8 +1351,10 @@ def play_period(context: SimulationContext, fixture: FixtureState, period: int) 
             if stop_seconds > 0:
                 play_stopped_until = second + stop_seconds
 
-        if is_deep and second >= play_stopped_until:
-            roll_deep_stats(context, fixture)
+        if is_deep and second >= play_stopped_until and fixture.scout_connected:
+            roll_deep_events(context, fixture)
+
+        flush_delta(context, fixture)  # everything of this second goes out as one delta
 
         if reopened:
             next_odds_second = second + next_odds_delay(context)
@@ -1131,19 +1374,24 @@ def play_period(context: SimulationContext, fixture: FixtureState, period: int) 
 # --- Special endings ---------------------------------------------------------------------------------
 
 
+def stop_feed(context: SimulationContext, fixture: FixtureState, stop_reason: str) -> None:
+    """The last message of a match: the feed stops covering it."""
+    send(context, fixture, "livegame", "match_stop", match_stop_body(stop_reason))
+
+
 def abandon_match(context: SimulationContext, fixture: FixtureState) -> None:
     """The match is interrupted by the weather, then abandoned: every open market is void."""
     send_bet_stop(context, fixture, "match_interrupted")
     fixture.stage = "interrupted"
     fixture.interruption_reason = "weather"
-    send_change(context, fixture, stage_change_body("interrupted", "weather"))
+    send_header_update(context, fixture)
 
     move_clock(fixture, ABANDON_WAIT_MINUTES)
     fixture.stage = "abandoned"
-    record = send_snapshot(context, fixture, "stage_change")
-    record.faults.append("abandoned")
+    send_full(context, fixture, "stage_change", ("abandoned",))
     send_odds(context, fixture, ALL_SCOPES)
     send_settlement(context, fixture, "abandoned", ALL_SCOPES)
+    stop_feed(context, fixture, "abandoned")
 
 
 def shootout_winner(penalty_score: dict, kicks: dict) -> str | None:
@@ -1167,7 +1415,7 @@ def play_penalties(context: SimulationContext, fixture: FixtureState) -> str:
     """Play a penalty shootout, one kick per minute; every kick is an incident. Returns the winning side."""
     fixture.stage = "penalties"
     fixture.penalties_started = True
-    send_snapshot(context, fixture, "stage_change")
+    send_full(context, fixture, "stage_change")
 
     kicks = {"home": 0, "away": 0}
 
@@ -1189,6 +1437,7 @@ def play_penalties(context: SimulationContext, fixture: FixtureState) -> str:
 
             incident["player"] = player_ref(shootout_taker(fixture, side, kicks[side]))
             send_incident(context, fixture, incident)
+            flush_delta(context, fixture)
 
             winner = shootout_winner(fixture.penalty_score, kicks)
             if winner is not None:
@@ -1210,19 +1459,20 @@ def leading_side(fixture: FixtureState) -> str | None:
 
 
 def finish_match(context: SimulationContext, fixture: FixtureState, stage: str, settlement_scope: str, scopes) -> None:
-    """The final snapshot, the last prices with the markets closed, and their settlement."""
+    """The final full update, the last prices with the markets closed, their settlement, and the feed stops."""
     fixture.stage = stage
     fixture.added_minutes = None
-    send_snapshot(context, fixture, "stage_change")
+    send_full(context, fixture, "stage_change")
     send_odds(context, fixture, scopes)
     send_settlement(context, fixture, settlement_scope, scopes)
+    stop_feed(context, fixture, "ended")
 
 
 def start_break(context: SimulationContext, fixture: FixtureState, stage: str) -> None:
     """A break between periods: the added time of the last period no longer applies."""
     fixture.stage = stage
     fixture.added_minutes = None
-    send_snapshot(context, fixture, "stage_change")
+    send_full(context, fixture, "stage_change")
 
 
 def play_extra_time_and_penalties(context: SimulationContext, fixture: FixtureState) -> None:
@@ -1257,18 +1507,35 @@ def play_extra_time_and_penalties(context: SimulationContext, fixture: FixtureSt
 # --- A whole match -----------------------------------------------------------------------------------
 
 
+def send_pre_match_odds(context: SimulationContext, fixture: FixtureState, start: datetime, end: datetime) -> None:
+    """Pre-match prices every 2 minutes, from `start` until just before `end`."""
+    offset_seconds = 0
+
+    while start + timedelta(seconds=offset_seconds) < end:
+        fixture.current_time = start + timedelta(seconds=offset_seconds)
+        send_odds(context, fixture)
+        offset_seconds = offset_seconds + PRE_MATCH_ODDS_EVERY_SECONDS
+
+
 def simulate_fixture(context: SimulationContext, fixture: FixtureState) -> list[OutgoingRecord]:
-    """Play one match from the pre-match snapshot to the last settlement. Returns its records in order."""
+    """Play one match from the pre-match full update to the match_stop. Returns its records in order."""
     pre_match_start = fixture.scheduled_start - timedelta(minutes=PRE_MATCH_MINUTES)
     fixture.current_time = pre_match_start
-    send_snapshot(context, fixture, "pre_match")
+    send_full(context, fixture, "pre_match")
     send(context, fixture, "livegame", "lineup", lineup_body(fixture))
+    send_pre_match_odds(context, fixture, pre_match_start, fixture.scheduled_start)
 
-    for offset_seconds in range(0, PRE_MATCH_MINUTES * 60, PRE_MATCH_ODDS_EVERY_SECONDS):
-        fixture.current_time = pre_match_start + timedelta(seconds=offset_seconds)
-        send_odds(context, fixture)
+    if fixture.kick_off_delay_seconds > 0:
+        # Kick-off is late: the stage says so, and pre-match prices go on until the match starts.
+        fixture.current_time = fixture.scheduled_start
+        fixture.stage = "delayed"
+        send_full(context, fixture, "stage_change")
+        actual_kick_off = fixture.scheduled_start + timedelta(seconds=fixture.kick_off_delay_seconds)
+        send_pre_match_odds(context, fixture, fixture.scheduled_start + timedelta(seconds=1), actual_kick_off)
+        fixture.current_time = actual_kick_off
+    else:
+        fixture.current_time = fixture.scheduled_start
 
-    fixture.current_time = fixture.scheduled_start
     start_period(context, fixture, 1)
     play_period(context, fixture, 1)
 
@@ -1294,12 +1561,32 @@ def simulate_fixture(context: SimulationContext, fixture: FixtureState) -> list[
 
     finish_match(context, fixture, "ended", "full_time", ("regular_time", "whole_match"))
 
-    # Example: about 850 records, from the pre_match snapshot to the full_time bet_settlement
+    # Example: about 1,000 records, from the pre_match full update to the match_stop
     return fixture.records
 
 
+def match_list_record(context: SimulationContext, fixtures: list[FixtureState], start_time: datetime) -> OutgoingRecord:
+    """The day's matches, sent one second before the first pre-match update. It belongs to no single
+    fixture: it has no fixture_id, its Kafka key is "match_list" and its producer_sequence is 1."""
+    payload = {
+        "event_id": new_event_id(context.rng),
+        "event_type": "livegame",
+        "message_type": "match_list",
+        "schema_version": SCHEMA_VERSION,
+        "provider_event_time": time_text(start_time - timedelta(seconds=1)),
+        "producer_sequence": 1,
+    }
+    list_body = match_list_body(fixtures)
+
+    for field_name in list_body:
+        payload[field_name] = list_body[field_name]
+
+    # Example: a record with key "match_list" and payload {"message_type": "match_list", "fixtures": [...]}
+    return OutgoingRecord(topic=context.livegame_topic, key=MATCH_LIST_KEY, payload=payload)
+
+
 def record_sort_key(record: OutgoingRecord) -> tuple[str, str, int]:
-    """Sort by event time; messages of the same millisecond by fixture, then by sequence."""
+    """Sort by event time; messages of the same millisecond by Kafka key, then by sequence."""
     payload = record.payload
     # Example: ("2026-01-01T15:10:03.000Z", "fixture-0001", 17)
     return (payload["provider_event_time"], record.key, payload["producer_sequence"])
@@ -1316,8 +1603,9 @@ def simulate_matches(
 ) -> list[OutgoingRecord]:
     """Simulate all matches and return every message in the order a live feed would send it.
 
-    start_time is the time of the first message (the pre-match snapshot); kick-off is 10 minutes later.
-    The Kafka key is always the fixture_id, so all messages of one match go to the same partition in order.
+    start_time is the time of the first pre-match update; kick-off is 10 minutes later. The match_list
+    comes one second before. Every other message has the fixture_id as Kafka key, so all messages of one
+    match go to the same partition in order.
     """
     if settings is None:
         settings = SimulationSettings()
@@ -1326,7 +1614,7 @@ def simulate_matches(
         rng=rng, settings=settings, livegame_topic=livegame_topic, liveodds_topic=liveodds_topic
     )
     fixtures = create_fixtures(fixture_count, start_time, rng, settings, fixture_prefix)
-    all_records = []
+    all_records = [match_list_record(context, fixtures, start_time)]
 
     for fixture in fixtures:
         fixture_records = simulate_fixture(context, fixture)
@@ -1335,5 +1623,5 @@ def simulate_matches(
 
     all_records.sort(key=record_sort_key)
 
-    # Example: 4 fixtures give about 3,500 records, interleaved by event time
+    # Example: 4 fixtures give about 4,500 records, interleaved by event time
     return all_records

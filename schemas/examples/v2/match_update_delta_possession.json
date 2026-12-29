@@ -1,0 +1,22 @@
+{
+  "event_id": "e439e76d-fd26-470a-8fdc-3a81c2eba580",
+  "event_type": "livegame",
+  "message_type": "match_update",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0001",
+  "provider_event_time": "2026-12-29T15:00:30.000Z",
+  "producer_sequence": 14,
+  "feed_type": "delta",
+  "header": {
+    "stage": "first_half",
+    "match_clock": {"match_time": "0:30", "match_minute": 0, "stoppage_minute": 0, "running": true},
+    "bet_status": "open",
+    "scout_connected": true,
+    "coverage_level": "deep",
+    "coverage_status": "confirmed",
+    "covered_from": "venue",
+    "expected_latency": "moderate",
+    "var_available": true
+  },
+  "stats": {"possession": {"home": 55, "away": 45}}
+}

@@ -1,0 +1,22 @@
+{
+  "event_id": "23128eee-958f-4d89-b023-8afd74e952e6",
+  "event_type": "livegame",
+  "message_type": "match_update",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0003",
+  "provider_event_time": "2026-12-29T15:07:50.001Z",
+  "producer_sequence": 96,
+  "feed_type": "delta",
+  "header": {
+    "stage": "interrupted",
+    "interruption_reason": "water_break",
+    "match_clock": {"match_time": "7:50", "match_minute": 7, "stoppage_minute": 0, "running": false},
+    "bet_status": "stopped",
+    "scout_connected": true,
+    "coverage_level": "deep",
+    "coverage_status": "confirmed",
+    "covered_from": "venue",
+    "expected_latency": "low",
+    "var_available": true
+  }
+}

@@ -11,7 +11,7 @@ Faults are applied in this order:
 Every faulted record lists its faults in ``record.faults``. The publisher sends
 them as the Kafka header ``synthetic-fault``, so tests can compare what was
 injected with what the pipeline detected. The payload itself is never marked.
-The simulator's scenarios (goal_cancelled, recovery_snapshot, abandoned, ...) use the
+The simulator's scenarios (goal_cancelled, recovery_update, abandoned, ...) use the
 same list, but those records are valid.
 """
 
@@ -24,9 +24,12 @@ from random import Random
 from producer.records import OutgoingRecord
 
 # Invalid faults per message type: the common ones fit every message, the others only their own type.
+# missing_fixture_id on a match_list removes the fixture_id of its first listed match.
 COMMON_INVALID_FAULTS = ("missing_fixture_id", "wrong_schema_version", "invalid_json")
-LIVEGAME_INVALID_FAULTS = ("negative_clock", "unknown_stage")
+MATCH_UPDATE_INVALID_FAULTS = ("negative_clock", "unknown_stage")
 LINEUP_INVALID_FAULTS = ("unknown_position",)
+MATCH_LIST_INVALID_FAULTS = ("unknown_coverage_level",)
+MATCH_STOP_INVALID_FAULTS = ("unknown_stop_reason",)
 ODDS_CHANGE_INVALID_FAULTS = ("non_positive_price",)
 BET_STOP_INVALID_FAULTS = ("unknown_bet_stop_reason",)
 BET_SETTLEMENT_INVALID_FAULTS = ("unknown_settlement_result",)
@@ -81,8 +84,12 @@ def invalid_faults_for(payload: dict) -> list[str]:
 
     if message_type == "lineup":
         possible_faults.extend(LINEUP_INVALID_FAULTS)
-    elif payload["event_type"] == "livegame":
-        possible_faults.extend(LIVEGAME_INVALID_FAULTS)
+    elif message_type == "match_list":
+        possible_faults.extend(MATCH_LIST_INVALID_FAULTS)
+    elif message_type == "match_stop":
+        possible_faults.extend(MATCH_STOP_INVALID_FAULTS)
+    elif message_type == "match_update":
+        possible_faults.extend(MATCH_UPDATE_INVALID_FAULTS)
     elif message_type == "odds_change":
         possible_faults.extend(ODDS_CHANGE_INVALID_FAULTS)
     elif message_type == "bet_stop":
@@ -98,10 +105,12 @@ def make_invalid(record: OutgoingRecord, rng: Random) -> str:
     """Break one record in a random way that the pipeline must detect. Returns the fault name."""
     payload = record.payload
     fault_name = rng.choice(invalid_faults_for(payload))
-    is_snapshot = payload["message_type"] == "match_snapshot"
 
     if fault_name == "missing_fixture_id":
-        del payload["fixture_id"]
+        if payload["message_type"] == "match_list":
+            del payload["fixtures"][0]["fixture_id"]
+        else:
+            del payload["fixture_id"]
     elif fault_name == "wrong_schema_version":
         payload["schema_version"] = "0.9"
     elif fault_name == "invalid_json":
@@ -109,19 +118,15 @@ def make_invalid(record: OutgoingRecord, rng: Random) -> str:
         full_text = record.value_text()
         record.raw_text = full_text[: len(full_text) // 2]
     elif fault_name == "negative_clock":
-        if is_snapshot:
-            payload["match_minute"] = -1
-        else:
-            payload["change_type"] = "match_clock"
-            payload["value"] = {"match_minute": -1, "stoppage_minute": 0}
+        payload["header"]["match_clock"]["match_minute"] = -1
     elif fault_name == "unknown_stage":
-        if is_snapshot:
-            payload["stage"] = "unknown"
-        else:
-            payload["change_type"] = "stage"
-            payload["value"] = {"stage": "unknown"}
+        payload["header"]["stage"] = "unknown"
     elif fault_name == "unknown_position":
         payload["home_players"][0]["position"] = "sweeper"
+    elif fault_name == "unknown_coverage_level":
+        payload["fixtures"][0]["coverage_level"] = "premium"
+    elif fault_name == "unknown_stop_reason":
+        payload["stop_reason"] = "unknown"
     elif fault_name == "non_positive_price":
         payload["markets"][0]["outcomes"][0]["price"] = 0.0
     elif fault_name == "unknown_bet_stop_reason":

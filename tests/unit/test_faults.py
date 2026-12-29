@@ -35,12 +35,13 @@ def first_record_of_type(message_type: str):
     raise AssertionError(f"no {message_type} record found")
 
 
-def first_change_of_type(change_type: str):
+def first_update_of_type(feed_type: str):
+    """Return a fresh copy of the first match_update of a feed type: full, delta or delta_update."""
     for record in ONE_MATCH:
         payload = record.payload
-        if payload["message_type"] == "match_change" and payload["change_type"] == change_type:
+        if payload["message_type"] == "match_update" and payload["feed_type"] == feed_type:
             return copy.deepcopy(record)
-    raise AssertionError(f"no {change_type} change found")
+    raise AssertionError(f"no {feed_type} update found")
 
 
 def event_ids(records) -> list[str]:
@@ -74,7 +75,10 @@ def test_zero_rates_change_nothing():
 
 
 def test_each_message_type_gets_its_own_invalid_faults():
-    assert "unknown_stage" in invalid_faults_for(first_record_of_type("match_snapshot").payload)
+    assert "unknown_stage" in invalid_faults_for(first_update_of_type("full").payload)
+    assert "negative_clock" in invalid_faults_for(first_update_of_type("delta").payload)
+    assert "unknown_coverage_level" in invalid_faults_for(first_record_of_type("match_list").payload)
+    assert "unknown_stop_reason" in invalid_faults_for(first_record_of_type("match_stop").payload)
     assert "non_positive_price" in invalid_faults_for(first_record_of_type("odds_change").payload)
     assert "unknown_bet_stop_reason" in invalid_faults_for(first_record_of_type("bet_stop").payload)
     assert "unknown_settlement_result" in invalid_faults_for(first_record_of_type("bet_settlement").payload)
@@ -98,29 +102,45 @@ def test_wrong_schema_version():
 
 
 def test_invalid_json_cannot_be_parsed():
-    record = first_record_of_type("match_snapshot")
+    record = first_update_of_type("full")
     make_invalid(record, FixedChoiceRandom("invalid_json"))
     with pytest.raises(json.JSONDecodeError):
         json.loads(record.value_text())
 
 
-def test_negative_clock_on_a_snapshot():
-    record = first_record_of_type("match_snapshot")
+def test_negative_clock_on_a_full_update():
+    record = first_update_of_type("full")
     make_invalid(record, FixedChoiceRandom("negative_clock"))
-    assert record.payload["match_minute"] < 0
+    assert record.payload["header"]["match_clock"]["match_minute"] < 0
 
 
-def test_negative_clock_on_a_change():
-    record = first_change_of_type("corners")
+def test_negative_clock_on_a_correction():
+    record = first_update_of_type("delta_update")
     make_invalid(record, FixedChoiceRandom("negative_clock"))
-    assert record.payload["change_type"] == "match_clock"
-    assert record.payload["value"]["match_minute"] < 0
+    assert record.payload["header"]["match_clock"]["match_minute"] < 0
 
 
 def test_unknown_stage():
-    record = first_record_of_type("match_snapshot")
+    record = first_update_of_type("delta")
     make_invalid(record, FixedChoiceRandom("unknown_stage"))
-    assert record.payload["stage"] == "unknown"
+    assert record.payload["header"]["stage"] == "unknown"
+
+
+def test_missing_fixture_id_on_the_match_list_breaks_its_first_entry():
+    record = first_record_of_type("match_list")
+    make_invalid(record, FixedChoiceRandom("missing_fixture_id"))
+    assert "fixture_id" not in record.payload["fixtures"][0]
+    assert record.key == "match_list"
+
+
+def test_unknown_coverage_level_and_stop_reason():
+    match_list = first_record_of_type("match_list")
+    make_invalid(match_list, FixedChoiceRandom("unknown_coverage_level"))
+    assert match_list.payload["fixtures"][0]["coverage_level"] == "premium"
+
+    match_stop = first_record_of_type("match_stop")
+    make_invalid(match_stop, FixedChoiceRandom("unknown_stop_reason"))
+    assert match_stop.payload["stop_reason"] == "unknown"
 
 
 def test_non_positive_price():
@@ -171,14 +191,14 @@ def test_duplicate_is_an_exact_copy_sent_right_after_the_original():
 
 
 def test_duplicate_payload_is_a_separate_copy():
-    records = fresh_records(1)  # the pre-match snapshot
+    records = copy.deepcopy(ONE_MATCH[1:2])  # the pre-match full update (record 0 is the match list)
     result = add_duplicates(records, Random(1), duplicate_rate=1.0, summary=FaultSummary())
 
-    original_snapshot = result[0]
-    duplicate_snapshot = result[1]
-    duplicate_snapshot.payload["score"]["home"] = 99
+    original_update = result[0]
+    duplicate_update = result[1]
+    duplicate_update.payload["score"]["home"] = 99
 
-    assert original_snapshot.payload["score"]["home"] == 0
+    assert original_update.payload["score"]["home"] == 0
 
 
 # ---------- late records ----------

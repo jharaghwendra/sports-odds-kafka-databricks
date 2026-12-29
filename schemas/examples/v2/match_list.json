@@ -1,0 +1,64 @@
+{
+  "event_id": "921ebce6-139f-4110-a0c7-3494ed192da3",
+  "event_type": "livegame",
+  "message_type": "match_list",
+  "schema_version": "2.0",
+  "provider_event_time": "2026-12-29T14:49:59.000Z",
+  "producer_sequence": 1,
+  "fixtures": [
+    {
+      "fixture_id": "fx-20261229T145000-0001",
+      "sport": "football",
+      "competition": "Synthetic Cup",
+      "home_team": "Northbridge Rovers",
+      "away_team": "Eastfield Athletic",
+      "scheduled_start": "2026-12-29T15:00:00.000Z",
+      "coverage_level": "deep"
+    },
+    {
+      "fixture_id": "fx-20261229T145000-0002",
+      "sport": "football",
+      "competition": "Synthetic Premier Division",
+      "home_team": "Harbour City",
+      "away_team": "Kingsmoor United",
+      "scheduled_start": "2026-12-29T15:00:00.000Z",
+      "coverage_level": "basic"
+    },
+    {
+      "fixture_id": "fx-20261229T145000-0003",
+      "sport": "football",
+      "competition": "Synthetic Cup",
+      "home_team": "Riverside Town",
+      "away_team": "Westvale Wanderers",
+      "scheduled_start": "2026-12-29T15:00:00.000Z",
+      "coverage_level": "deep"
+    },
+    {
+      "fixture_id": "fx-20261229T145000-0004",
+      "sport": "football",
+      "competition": "Synthetic Cup",
+      "home_team": "Ashford Albion",
+      "away_team": "Stonegate FC",
+      "scheduled_start": "2026-12-29T15:00:00.000Z",
+      "coverage_level": "basic"
+    },
+    {
+      "fixture_id": "fx-20261229T145000-0005",
+      "sport": "football",
+      "competition": "Synthetic Premier Division",
+      "home_team": "Millbrook Rangers",
+      "away_team": "Oakhurst County",
+      "scheduled_start": "2026-12-29T15:00:00.000Z",
+      "coverage_level": "deep"
+    },
+    {
+      "fixture_id": "fx-20261229T145000-0006",
+      "sport": "football",
+      "competition": "Synthetic Premier Division",
+      "home_team": "Ironside Borough",
+      "away_team": "Lakeshore Rovers",
+      "scheduled_start": "2026-12-29T15:00:00.000Z",
+      "coverage_level": "basic"
+    }
+  ]
+}
