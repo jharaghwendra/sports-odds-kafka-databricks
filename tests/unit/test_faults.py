@@ -79,6 +79,8 @@ def test_each_message_type_gets_its_own_invalid_faults():
     assert "unknown_bet_stop_reason" in invalid_faults_for(first_record_of_type("bet_stop").payload)
     assert "unknown_settlement_result" in invalid_faults_for(first_record_of_type("bet_settlement").payload)
     assert "non_positive_price" not in invalid_faults_for(first_record_of_type("bet_stop").payload)
+    assert "unknown_position" in invalid_faults_for(first_record_of_type("lineup").payload)
+    assert "unknown_stage" not in invalid_faults_for(first_record_of_type("lineup").payload)
 
 
 def test_missing_fixture_id_keeps_the_kafka_key():

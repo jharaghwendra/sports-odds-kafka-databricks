@@ -13,6 +13,7 @@ from producer.faults import (
     BET_SETTLEMENT_INVALID_FAULTS,
     BET_STOP_INVALID_FAULTS,
     COMMON_INVALID_FAULTS,
+    LINEUP_INVALID_FAULTS,
     LIVEGAME_INVALID_FAULTS,
     ODDS_CHANGE_INVALID_FAULTS,
     make_invalid,
@@ -29,8 +30,9 @@ EVERY_SCENARIO = SimulationSettings(
     feed_health_rate=0.5,
     scout_disconnect_rate=1.0,
     abandon_rate=0.25,
+    interruption_rate=0.5,
 )
-RECORDS = make_records(fixture_count=4, seed=100, settings=EVERY_SCENARIO)  # a seed that has every scenario
+RECORDS = make_records(fixture_count=4, seed=101, settings=EVERY_SCENARIO)  # a seed that has every scenario
 PENALTIES_MATCH = play_one_match(SimulationSettings(knockout_rate=1.0), seed=7, home_goal_rate=0.0, away_goal_rate=0.0)
 
 
@@ -45,7 +47,7 @@ def schema_errors(payload: dict) -> list[str]:
 
 def build_invalid_cases() -> list[tuple[str, str]]:
     """Every (message_type, fault) combination the producer can inject."""
-    message_types = ("match_snapshot", "match_change", "odds_change", "bet_stop", "bet_settlement")
+    message_types = ("match_snapshot", "match_change", "lineup", "odds_change", "bet_stop", "bet_settlement")
     cases = []
 
     for message_type in message_types:
@@ -55,6 +57,8 @@ def build_invalid_cases() -> list[tuple[str, str]]:
     for fault in LIVEGAME_INVALID_FAULTS:
         cases.append(("match_snapshot", fault))
         cases.append(("match_change", fault))
+    for fault in LINEUP_INVALID_FAULTS:
+        cases.append(("lineup", fault))
     for fault in ODDS_CHANGE_INVALID_FAULTS:
         cases.append(("odds_change", fault))
     for fault in BET_STOP_INVALID_FAULTS:
@@ -98,6 +102,25 @@ def test_generated_messages_cover_every_stage_change_and_scenario():
         "sent_after_reconnect",
         "abandoned",
     }
+
+
+def test_generated_messages_cover_the_new_incident_types():
+    """Substitutions, VAR, penalties in play, shootout kicks and interruptions all reach the feed."""
+    incident_types = set()
+    interruption_reasons = set()
+
+    for record in RECORDS + PENALTIES_MATCH:
+        payload = record.payload
+        if payload["message_type"] != "match_change":
+            continue
+        if "incident" in payload:
+            incident_types.add(payload["incident"]["incident_type"])
+        if payload["change_type"] == "stage" and "interruption_reason" in payload["value"]:
+            interruption_reasons.add(payload["value"]["interruption_reason"])
+
+    for incident_type in ("substitution", "var_review", "var_decision", "penalty_awarded", "shootout_scored"):
+        assert incident_type in incident_types
+    assert len(interruption_reasons) >= 2  # the weather of the abandoned match, and a normal interruption
 
 
 def test_event_times_are_utc_iso8601():

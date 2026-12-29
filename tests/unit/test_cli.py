@@ -113,6 +113,8 @@ def records_line(error_text: str) -> int:
         ["--fixtures", "0"],
         ["--speed", "-1"],
         ["--knockout-rate", "1.5"],
+        ["--deep-coverage-rate", "1.5"],
+        ["--interruption-rate", "-0.5"],
         ["--goal-cancel-rate", "-0.1"],
         ["--recovery-rate", "2"],
         ["--abandon-rate", "1.01"],
@@ -134,6 +136,8 @@ def test_default_options_are_valid():
     assert args.fixtures == 4
     assert args.speed == 0.0
     assert args.knockout_rate == 0.5
+    assert args.deep_coverage_rate == 0.5
+    assert args.interruption_rate == 0.15
     assert args.livegame_topic == "sports.livegame.v1"
     assert args.liveodds_topic == "sports.liveodds.v1"
 

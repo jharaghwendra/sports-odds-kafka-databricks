@@ -13,6 +13,8 @@
     "side": "home",
     "match_clock": "51:27",
     "recorded_at": "2026-12-29T16:08:30Z",
-    "player": {"name": "Leo Marsh", "shirt_number": 9}
+    "player": {"player_id": "pl-03-09", "name": "Leo Marsh", "shirt_number": 9},
+    "goal_type": "shot",
+    "assist": {"player_id": "pl-03-17", "name": "Raf Novak", "shirt_number": 17}
   }
 }

@@ -1,12 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Synthetic live-game message, schema version 2.0",
-  "description": "Topic sports.livegame.v1. Two message types: match_snapshot carries the full match state; match_change carries one changed field group. See docs/design-decisions.md DD-21.",
+  "description": "Topic sports.livegame.v1. Three message types: match_snapshot carries the full match state; match_change carries one changed field group or one new incident; lineup carries both teams' players. See docs/design-decisions.md DD-21.",
   "type": "object",
   "allOf": [{"$ref": "#/$defs/envelope"}],
   "oneOf": [
     {"$ref": "#/$defs/match_snapshot"},
-    {"$ref": "#/$defs/match_change"}
+    {"$ref": "#/$defs/match_change"},
+    {"$ref": "#/$defs/lineup"}
   ],
   "unevaluatedProperties": false,
   "$defs": {
@@ -16,7 +17,7 @@
       "properties": {
         "event_id": {"type": "string", "minLength": 1},
         "event_type": {"const": "livegame"},
-        "message_type": {"enum": ["match_snapshot", "match_change"]},
+        "message_type": {"enum": ["match_snapshot", "match_change", "lineup"]},
         "schema_version": {"const": "2.0"},
         "fixture_id": {"type": "string", "minLength": 1},
         "provider_event_time": {"type": "string", "format": "date-time"},
@@ -24,12 +25,23 @@
       }
     },
     "count": {"type": "integer", "minimum": 0},
+    "side": {"enum": ["home", "away"]},
     "home_away": {
       "type": "object",
       "required": ["home", "away"],
       "properties": {
         "home": {"$ref": "#/$defs/count"},
         "away": {"$ref": "#/$defs/count"}
+      },
+      "additionalProperties": false
+    },
+    "possession": {
+      "description": "Share of possession in percent; home + away = 100.",
+      "type": "object",
+      "required": ["home", "away"],
+      "properties": {
+        "home": {"type": "integer", "minimum": 0, "maximum": 100},
+        "away": {"type": "integer", "minimum": 0, "maximum": 100}
       },
       "additionalProperties": false
     },
@@ -41,6 +53,10 @@
         "ended", "ended_after_extra_time", "ended_after_penalties",
         "interrupted", "abandoned"
       ]
+    },
+    "interruption_reason": {
+      "description": "Why play stopped while the stage is interrupted.",
+      "enum": ["water_break", "injury", "weather", "crowd_trouble", "technical", "other"]
     },
     "period_scores": {
       "description": "Goals per period: 1 and 2 are the halves, 3 and 4 the halves of extra time. Penalties are not a period; see penalty_score.",
@@ -57,44 +73,118 @@
         "additionalProperties": false
       }
     },
+    "player": {
+      "description": "A player as an incident refers to it; player_id matches the lineup.",
+      "type": "object",
+      "required": ["player_id", "name", "shirt_number"],
+      "properties": {
+        "player_id": {"type": "string", "minLength": 1},
+        "name": {"type": "string", "minLength": 1},
+        "shirt_number": {"type": "integer", "minimum": 1, "maximum": 99}
+      },
+      "additionalProperties": false
+    },
     "incident": {
       "description": "One thing that happened in the match. incident_id stays the same when the incident is re-sent, corrected or deleted. match_clock is the match time it happened (minutes:seconds, running on through stoppage time); recorded_at is when it was entered at the source, which can be well before the message was sent (scout offline).",
       "type": "object",
       "required": ["incident_id", "incident_type", "side", "match_clock", "recorded_at"],
       "properties": {
         "incident_id": {"type": "string", "minLength": 1},
-        "incident_type": {"enum": ["goal", "yellow_card", "red_card", "corner", "penalty_scored"]},
-        "side": {"enum": ["home", "away"]},
+        "incident_type": {
+          "description": "Counted types change a total: goal (score), yellow_card (yellow_cards), red_card and yellow_red_card (red_cards), corner (corners), shootout_scored (penalty_score). The others are recorded only: penalty_awarded, penalty_missed (in play), shootout_missed, substitution, var_review, var_decision.",
+          "enum": [
+            "goal", "yellow_card", "red_card", "yellow_red_card", "corner", "shootout_scored",
+            "penalty_awarded", "penalty_missed", "shootout_missed", "substitution", "var_review", "var_decision"
+          ]
+        },
+        "side": {"$ref": "#/$defs/side"},
         "match_clock": {"type": "string", "pattern": "^[0-9]{1,3}:[0-5][0-9]$"},
         "recorded_at": {"type": "string", "format": "date-time"},
-        "player": {
-          "type": "object",
-          "required": ["name", "shirt_number"],
-          "properties": {
-            "name": {"type": "string", "minLength": 1},
-            "shirt_number": {"type": "integer", "minimum": 1, "maximum": 99}
-          },
-          "additionalProperties": false
+        "player": {"$ref": "#/$defs/player"},
+        "goal_type": {"description": "Goals only. For an own goal, side is the team the goal counts for and player is from the other team.", "enum": ["shot", "header", "free_kick", "penalty", "own_goal"]},
+        "assist": {"$ref": "#/$defs/player", "description": "Goals only: the player who set the goal up."},
+        "penalty_reason": {"description": "penalty_awarded only.", "enum": ["foul", "handball"]},
+        "player_out": {"$ref": "#/$defs/player", "description": "substitution only."},
+        "player_in": {"$ref": "#/$defs/player", "description": "substitution only."},
+        "var_subject": {"description": "var_review and var_decision only: what the video referee checks.", "enum": ["goal", "penalty", "red_card"]},
+        "var_outcome": {"description": "var_decision only: confirmed keeps the reviewed incident, overturned deletes it.", "enum": ["confirmed", "overturned"]},
+        "reviewed_incident_id": {"description": "var_review and var_decision only: the incident under review.", "type": "string", "minLength": 1}
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {"properties": {"incident_type": {"const": "goal"}}},
+          "else": {"not": {"anyOf": [{"required": ["goal_type"]}, {"required": ["assist"]}]}}
+        },
+        {
+          "if": {"properties": {"incident_type": {"const": "penalty_awarded"}}},
+          "then": {"required": ["penalty_reason"]},
+          "else": {"not": {"required": ["penalty_reason"]}}
+        },
+        {
+          "if": {"properties": {"incident_type": {"const": "substitution"}}},
+          "then": {"required": ["player_out", "player_in"], "not": {"required": ["player"]}},
+          "else": {"not": {"anyOf": [{"required": ["player_out"]}, {"required": ["player_in"]}]}}
+        },
+        {
+          "if": {"properties": {"incident_type": {"const": "var_review"}}},
+          "then": {"required": ["var_subject", "reviewed_incident_id"], "not": {"required": ["var_outcome"]}}
+        },
+        {
+          "if": {"properties": {"incident_type": {"const": "var_decision"}}},
+          "then": {"required": ["var_subject", "var_outcome", "reviewed_incident_id"]}
+        },
+        {
+          "if": {"properties": {"incident_type": {"not": {"enum": ["var_review", "var_decision"]}}}},
+          "then": {"not": {"anyOf": [{"required": ["var_subject"]}, {"required": ["var_outcome"]}, {"required": ["reviewed_incident_id"]}]}}
         }
+      ]
+    },
+    "no_incident": {"not": {"anyOf": [{"required": ["incident"]}, {"required": ["deleted_incident"]}]}},
+    "lineup_player": {
+      "type": "object",
+      "required": ["player_id", "name", "shirt_number", "position", "starter"],
+      "properties": {
+        "player_id": {"type": "string", "minLength": 1},
+        "name": {"type": "string", "minLength": 1},
+        "shirt_number": {"type": "integer", "minimum": 1, "maximum": 99},
+        "position": {"enum": ["goalkeeper", "defender", "midfielder", "forward"]},
+        "starter": {"type": "boolean", "description": "True for the starting eleven, false for a substitute."}
       },
       "additionalProperties": false
     },
-    "no_incident": {"not": {"anyOf": [{"required": ["incident"]}, {"required": ["deleted_incident"]}]}},
+    "lineup": {
+      "description": "Both teams' players, sent before the match. Substitutions during the match are incidents.",
+      "type": "object",
+      "required": ["home_players", "away_players"],
+      "properties": {
+        "message_type": {"const": "lineup"},
+        "home_players": {"type": "array", "minItems": 11, "items": {"$ref": "#/$defs/lineup_player"}},
+        "away_players": {"type": "array", "minItems": 11, "items": {"$ref": "#/$defs/lineup_player"}}
+      }
+    },
     "match_snapshot": {
       "type": "object",
-      "required": ["snapshot_reason", "sport", "competition", "knockout", "home_team", "away_team", "scheduled_start", "stage", "match_minute", "stoppage_minute", "score", "period_scores", "stats", "scout_connected", "incidents"],
+      "required": ["snapshot_reason", "sport", "competition", "knockout", "coverage_level", "home_team", "away_team", "scheduled_start", "weather", "pitch_condition", "stage", "match_minute", "stoppage_minute", "score", "period_scores", "stats", "scout_connected", "incidents"],
       "properties": {
         "message_type": {"const": "match_snapshot"},
         "snapshot_reason": {"enum": ["pre_match", "stage_change", "recovery"]},
         "sport": {"type": "string", "minLength": 1},
         "competition": {"type": "string", "minLength": 1},
         "knockout": {"type": "boolean", "description": "True for a cup match that needs a winner: a draw after 90 minutes goes to extra time, then penalties."},
+        "coverage_level": {"description": "basic: goals, cards and corners only. deep: also shots, dangerous attacks and possession (in stats and team_stats changes). A stat a match does not cover is absent, never 0.", "enum": ["basic", "deep"]},
         "home_team": {"type": "string", "minLength": 1},
         "away_team": {"type": "string", "minLength": 1},
         "scheduled_start": {"type": "string", "format": "date-time"},
+        "weather": {"enum": ["good", "medium", "bad", "indoor"]},
+        "pitch_condition": {"enum": ["good", "medium", "bad"]},
+        "attendance": {"$ref": "#/$defs/count", "description": "Present from kick-off."},
+        "kick_off_side": {"$ref": "#/$defs/side", "description": "The team that kicked off the match; present from kick-off."},
         "stage": {"$ref": "#/$defs/stage"},
+        "interruption_reason": {"$ref": "#/$defs/interruption_reason"},
         "match_minute": {"$ref": "#/$defs/count"},
         "stoppage_minute": {"$ref": "#/$defs/count"},
+        "added_minutes": {"$ref": "#/$defs/count", "description": "Added time announced for the current period; present once announced."},
         "score": {"$ref": "#/$defs/home_away"},
         "period_scores": {"$ref": "#/$defs/period_scores"},
         "penalty_score": {"$ref": "#/$defs/home_away", "description": "Only present once a penalty shootout has started."},
@@ -104,30 +194,52 @@
           "properties": {
             "yellow_cards": {"$ref": "#/$defs/home_away"},
             "red_cards": {"$ref": "#/$defs/home_away"},
-            "corners": {"$ref": "#/$defs/home_away"}
+            "corners": {"$ref": "#/$defs/home_away"},
+            "shots_on_target": {"$ref": "#/$defs/home_away"},
+            "shots_off_target": {"$ref": "#/$defs/home_away"},
+            "dangerous_attacks": {"$ref": "#/$defs/home_away"},
+            "possession": {"$ref": "#/$defs/possession"}
           },
           "additionalProperties": false
         },
         "scout_connected": {"type": "boolean", "description": "False while the source (the scout at the venue) has lost its connection."},
         "incidents": {"type": "array", "description": "Every incident so far that has not been deleted, with corrections applied.", "items": {"$ref": "#/$defs/incident"}}
-      }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"coverage_level": {"const": "deep"}}},
+          "then": {"properties": {"stats": {"required": ["shots_on_target", "shots_off_target", "dangerous_attacks", "possession"]}}},
+          "else": {"properties": {"stats": {"maxProperties": 3}}}
+        },
+        {
+          "if": {"properties": {"stage": {"const": "interrupted"}}},
+          "then": {"required": ["interruption_reason"]},
+          "else": {"not": {"required": ["interruption_reason"]}}
+        }
+      ]
     },
     "match_change": {
       "type": "object",
       "required": ["change_type"],
       "properties": {
         "message_type": {"const": "match_change"},
-        "change_type": {"enum": ["match_clock", "score", "yellow_cards", "red_cards", "corners", "penalty_score", "stage", "scout_connection", "incident_update", "incident_deleted"]},
+        "change_type": {"enum": ["match_clock", "added_time", "score", "yellow_cards", "red_cards", "corners", "penalty_score", "team_stats", "stage", "scout_connection", "incident_added", "incident_update", "incident_deleted"]},
         "value": {
           "type": "object",
           "minProperties": 1,
           "properties": {
             "match_minute": {"$ref": "#/$defs/count"},
             "stoppage_minute": {"$ref": "#/$defs/count"},
+            "added_minutes": {"$ref": "#/$defs/count"},
             "home": {"$ref": "#/$defs/count"},
             "away": {"$ref": "#/$defs/count"},
             "period_scores": {"$ref": "#/$defs/period_scores"},
+            "shots_on_target": {"$ref": "#/$defs/home_away"},
+            "shots_off_target": {"$ref": "#/$defs/home_away"},
+            "dangerous_attacks": {"$ref": "#/$defs/home_away"},
+            "possession": {"$ref": "#/$defs/possession"},
             "stage": {"$ref": "#/$defs/stage"},
+            "interruption_reason": {"$ref": "#/$defs/interruption_reason"},
             "scout_connected": {"type": "boolean"}
           },
           "additionalProperties": false
@@ -141,6 +253,10 @@
           "then": {"required": ["value"], "properties": {"value": {"required": ["match_minute", "stoppage_minute"], "maxProperties": 2}}, "allOf": [{"$ref": "#/$defs/no_incident"}]}
         },
         {
+          "if": {"properties": {"change_type": {"const": "added_time"}}},
+          "then": {"description": "Added time announced at the end of a period.", "required": ["value"], "properties": {"value": {"required": ["added_minutes"], "maxProperties": 1}}, "allOf": [{"$ref": "#/$defs/no_incident"}]}
+        },
+        {
           "if": {"properties": {"change_type": {"const": "score"}}},
           "then": {"required": ["value", "incident"], "properties": {"value": {"required": ["home", "away", "period_scores"], "maxProperties": 3}, "incident": {"properties": {"incident_type": {"const": "goal"}}}}, "not": {"required": ["deleted_incident"]}}
         },
@@ -150,7 +266,7 @@
         },
         {
           "if": {"properties": {"change_type": {"const": "red_cards"}}},
-          "then": {"properties": {"incident": {"properties": {"incident_type": {"const": "red_card"}}}}}
+          "then": {"properties": {"incident": {"properties": {"incident_type": {"enum": ["red_card", "yellow_red_card"]}}}}}
         },
         {
           "if": {"properties": {"change_type": {"const": "corners"}}},
@@ -158,34 +274,70 @@
         },
         {
           "if": {"properties": {"change_type": {"const": "penalty_score"}}},
-          "then": {"properties": {"incident": {"properties": {"incident_type": {"const": "penalty_scored"}}}}}
+          "then": {"properties": {"incident": {"properties": {"incident_type": {"const": "shootout_scored"}}}}}
         },
         {
           "if": {"properties": {"change_type": {"enum": ["yellow_cards", "red_cards", "corners", "penalty_score"]}}},
           "then": {"required": ["value", "incident"], "properties": {"value": {"required": ["home", "away"], "maxProperties": 2}}, "not": {"required": ["deleted_incident"]}}
         },
         {
+          "if": {"properties": {"change_type": {"const": "team_stats"}}},
+          "then": {"description": "Deep-coverage matches only: the current shot, attack and possession totals.", "required": ["value"], "properties": {"value": {"required": ["shots_on_target", "shots_off_target", "dangerous_attacks", "possession"], "maxProperties": 4}}, "allOf": [{"$ref": "#/$defs/no_incident"}]}
+        },
+        {
           "if": {"properties": {"change_type": {"const": "stage"}}},
-          "then": {"required": ["value"], "properties": {"value": {"required": ["stage"], "maxProperties": 1}}, "allOf": [{"$ref": "#/$defs/no_incident"}]}
+          "then": {
+            "required": ["value"],
+            "properties": {"value": {"required": ["stage"], "maxProperties": 2}},
+            "allOf": [{"$ref": "#/$defs/no_incident"}],
+            "if": {"properties": {"value": {"properties": {"stage": {"const": "interrupted"}}}}},
+            "then": {"properties": {"value": {"required": ["interruption_reason"]}}},
+            "else": {"properties": {"value": {"maxProperties": 1}}}
+          }
         },
         {
           "if": {"properties": {"change_type": {"const": "scout_connection"}}},
           "then": {"required": ["value"], "properties": {"value": {"required": ["scout_connected"], "maxProperties": 1}}, "allOf": [{"$ref": "#/$defs/no_incident"}]}
         },
         {
+          "if": {"properties": {"change_type": {"const": "incident_added"}}},
+          "then": {
+            "description": "An incident that changes no total: a penalty awarded or missed, a shootout miss, a substitution, a VAR review or decision.",
+            "required": ["incident"],
+            "properties": {"incident": {"properties": {"incident_type": {"enum": ["penalty_awarded", "penalty_missed", "shootout_missed", "substitution", "var_review", "var_decision"]}}}},
+            "not": {"anyOf": [{"required": ["value"]}, {"required": ["deleted_incident"]}]}
+          }
+        },
+        {
           "if": {"properties": {"change_type": {"const": "incident_update"}}},
-          "then": {"description": "A correction: the same incident re-sent with details added later, e.g. the player.", "required": ["incident"], "properties": {"incident": {"required": ["player"]}}, "not": {"anyOf": [{"required": ["value"]}, {"required": ["deleted_incident"]}]}}
+          "then": {
+            "description": "A correction: the same incident re-sent with details added later: the player, and for a goal its type and assist.",
+            "required": ["incident"],
+            "properties": {"incident": {"required": ["player"], "properties": {"incident_type": {"enum": ["goal", "yellow_card", "red_card"]}}}},
+            "not": {"anyOf": [{"required": ["value"]}, {"required": ["deleted_incident"]}]}
+          }
         },
         {
           "if": {"properties": {"change_type": {"const": "incident_deleted"}}},
           "then": {
-            "description": "An incident taken back (entered by mistake, or a goal cancelled by VAR): the deleted incident as it was, plus the corrected totals of its field group.",
-            "required": ["deleted_incident", "value"],
-            "properties": {"value": {"required": ["home", "away"], "maxProperties": 3}},
+            "description": "An incident taken back (entered by mistake, or overturned by VAR): the deleted incident as it was, plus the corrected totals of its field group when it was a counted incident.",
+            "required": ["deleted_incident"],
+            "properties": {"deleted_incident": {"properties": {"incident_type": {"enum": ["goal", "yellow_card", "red_card", "corner", "penalty_awarded"]}}}},
             "not": {"required": ["incident"]},
-            "if": {"properties": {"deleted_incident": {"properties": {"incident_type": {"const": "goal"}}}}},
-            "then": {"properties": {"value": {"required": ["period_scores"]}}},
-            "else": {"properties": {"value": {"maxProperties": 2}}}
+            "allOf": [
+              {
+                "if": {"properties": {"deleted_incident": {"properties": {"incident_type": {"const": "goal"}}}}},
+                "then": {"required": ["value"], "properties": {"value": {"required": ["home", "away", "period_scores"], "maxProperties": 3}}}
+              },
+              {
+                "if": {"properties": {"deleted_incident": {"properties": {"incident_type": {"enum": ["yellow_card", "red_card", "corner"]}}}}},
+                "then": {"required": ["value"], "properties": {"value": {"required": ["home", "away"], "maxProperties": 2}}}
+              },
+              {
+                "if": {"properties": {"deleted_incident": {"properties": {"incident_type": {"const": "penalty_awarded"}}}}},
+                "then": {"not": {"required": ["value"]}}
+              }
+            ]
           }
         }
       ]

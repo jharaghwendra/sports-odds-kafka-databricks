@@ -68,6 +68,20 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--knockout-rate", type=float, default=0.5, metavar="RATE", help="share of cup matches (extra time possible)"
     )
     parser.add_argument(
+        "--deep-coverage-rate",
+        type=float,
+        default=0.5,
+        metavar="RATE",
+        help="share of matches with deep coverage: shots, dangerous attacks and possession",
+    )
+    parser.add_argument(
+        "--interruption-rate",
+        type=float,
+        default=0.15,
+        metavar="RATE",
+        help="share of matches with a temporary interruption (water break, injury, ...)",
+    )
+    parser.add_argument(
         "--goal-cancel-rate", type=float, default=0.05, metavar="RATE", help="share of goals cancelled by VAR"
     )
     parser.add_argument(
@@ -123,6 +137,8 @@ def validate_args(args: argparse.Namespace) -> None:
 
     rates = {
         "--knockout-rate": args.knockout_rate,
+        "--deep-coverage-rate": args.deep_coverage_rate,
+        "--interruption-rate": args.interruption_rate,
         "--goal-cancel-rate": args.goal_cancel_rate,
         "--card-delete-rate": args.card_delete_rate,
         "--recovery-rate": args.recovery_rate,
@@ -332,6 +348,8 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = SimulationSettings(
         knockout_rate=args.knockout_rate,
+        deep_coverage_rate=args.deep_coverage_rate,
+        interruption_rate=args.interruption_rate,
         goal_cancel_rate=args.goal_cancel_rate,
         card_delete_rate=args.card_delete_rate,
         recovery_rate=args.recovery_rate,

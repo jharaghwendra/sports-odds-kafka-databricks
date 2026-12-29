@@ -115,7 +115,7 @@
       "required": ["reason", "market_group"],
       "properties": {
         "message_type": {"const": "bet_stop"},
-        "reason": {"description": "possible_goal: a dangerous attack, often without a goal. feed_health: the data cannot be trusted right now (scout disconnected, delivery problem); not about the match itself.", "enum": ["possible_goal", "goal", "red_card", "var_review", "penalty_shootout", "match_interrupted", "feed_health"]},
+        "reason": {"description": "possible_goal: a dangerous attack, often without a goal. penalty: a penalty was awarded during play. feed_health: the data cannot be trusted right now (scout disconnected, delivery problem); not about the match itself.", "enum": ["possible_goal", "goal", "red_card", "penalty", "var_review", "penalty_shootout", "match_interrupted", "feed_health"]},
         "market_group": {"const": "all"}
       }
     },

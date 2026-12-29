@@ -362,9 +362,11 @@ empty (DD-23). Bronze keeps its columns.
 
 ```text
 bronze.sports_events ──┬──► silver.match_events ──┬──► silver.match_state ──┬──► gold.live_fixture_current
-   (2.0 records)       │                         │  (merged, DD-22)       └──► gold.live_fixture_history
-                       │                         └──► silver.match_incidents ──► gold.live_match_incidents
-                       │                            (upsert + soft delete)
+   (2.0 records)       │                         │  (merged, DD-22)       ├──► gold.live_fixture_history
+                       │                         │                        └──► gold.match_team_stats
+                       │                         ├──► silver.match_incidents ──► gold.live_match_incidents
+                       │                         │   (upsert + soft delete)
+                       │                         └──► silver.match_lineups ────► gold.dim_player
                        ├──► silver.odds_change_outcomes ──┬──► gold.live_odds_current
                        │                                  ├──► gold.bookmaker_live_metrics
                        ├──► silver.bet_stops ─────────────┴──► gold.market_availability
@@ -376,9 +378,10 @@ bronze.sports_events ──┬──► silver.match_events ──┬──► s
 
 | Table | Grain | Key | Source and notes |
 |---|---|---|---|
-| `silver.match_events` | One valid live-game message (snapshot or change) | `event_id` | Live-game topic, 2.0. Dedup as DD-06. Change values kept per field group. |
-| `silver.match_state` | Complete match state after one accepted message | `(fixture_id, producer_sequence)` | Merge of `match_events` (DD-22). Every field group plus the sequence it came from, and `scout_connected`. |
-| `silver.match_incidents` | One incident | `incident_id` | Merge of `match_events` (DD-22): inserted by a counted change, corrected by `incident_update` (player), soft-deleted by `incident_deleted` or by a newer snapshot that no longer lists it (`is_deleted`, `deleted_at`). Keeps `match_clock`, `recorded_at` and the arrival time, so late entries are visible. |
+| `silver.match_events` | One valid live-game message (snapshot, change or lineup) | `event_id` | Live-game topic, 2.0. Dedup as DD-06. Change values kept per field group. |
+| `silver.match_state` | Complete match state after one accepted message | `(fixture_id, producer_sequence)` | Merge of `match_events` (DD-22). Every field group plus the sequence it came from, `scout_connected`, `coverage_level`, match context (weather, pitch, attendance, kick-off team), `added_minutes`, `interruption_reason`, and the team-stats group (NULL for `basic` coverage). |
+| `silver.match_incidents` | One incident | `incident_id` | Merge of `match_events` (DD-22): inserted by a counted change or `incident_added`, corrected by `incident_update` (player, goal type, assist), soft-deleted by `incident_deleted` or by a newer snapshot that no longer lists it (`is_deleted`, `deleted_at`). Keeps `match_clock`, `recorded_at` and the arrival time, so late entries are visible, and the type-specific fields (`player_id`, `goal_type`, `assist_player_id`, `penalty_reason`, `player_out_id` / `player_in_id`, `var_subject`, `var_outcome`, `reviewed_incident_id`). |
+| `silver.match_lineups` | One player of one fixture | `(fixture_id, player_id)` | `lineup` messages: team side, name, shirt number, position, starter. |
 | `silver.odds_change_outcomes` | One outcome of one market of one `odds_change` | `(event_id, outcome_id)` | Odds topic, 2.0. Market status, `total` line as a decimal, price. |
 | `silver.bet_stops` | One `bet_stop` | `event_id` | Odds topic, 2.0. Reason. |
 | `silver.bet_settlement_outcomes` | One outcome of one settled market | `(event_id, outcome_id)` | Odds topic, 2.0. Result, settlement scope. |
@@ -390,9 +393,11 @@ bronze.sports_events ──┬──► silver.match_events ──┬──► s
 |---|---|---|---|
 | `gold.live_fixture_current` | Fixture | `fixture_id` | Live board: stage, minute, score, half-time score, cards, corners (SCD 1). |
 | `gold.live_fixture_history` | Version of a fixture's state | `(fixture_id, __START_AT)` | Match timeline (SCD 2). A new version when stage, score, cards or corners change. |
-| `gold.live_match_incidents` | One incident | `incident_id` | Goals, cards, corners and penalties with match clock, team and player, from `silver.match_incidents`; deleted ones (VAR, mistakes) flagged, not counted. |
+| `gold.live_match_incidents` | One incident | `incident_id` | Goals (with type and assist), cards, corners, penalties, shootout kicks, substitutions and VAR reviews with match clock, team and player, from `silver.match_incidents`; deleted ones (VAR, mistakes) flagged, not counted. |
+| `gold.dim_player` | Player | `player_id` | Name, team, position, shirt number, from `silver.match_lineups` (squads are stable per team). |
+| `gold.match_team_stats` | Fixture and team | `(fixture_id, side)` | Deep-coverage fixtures: shots on and off target, dangerous attacks, possession. Basic-coverage fixtures have a row with NULL stats, not 0. |
 | `gold.live_odds_current` | Outcome of a market | `(fixture_id, market_id, outcome_id)` | Current price board with market status (SCD 1). |
-| `gold.market_availability` | Market and suspension interval | `(fixture_id, market_id, suspended_from)` | Time suspended vs open, reason, time to reopen after a goal. |
+| `gold.market_availability` | Market and suspension interval | `(fixture_id, market_id, suspended_from)` | Time suspended vs open, reason (including penalty, VAR review and the interruption reason), time to reopen after a goal. |
 | `gold.settlement_results` | Settled outcome | `(fixture_id, market_id, outcome_id)` | Won / lost / void, delay from the end of the period to settlement, void rate. |
 | `gold.bookmaker_live_metrics` | 5-minute window, sport, competition, market type | window + dimensions | Activity and margin per market type. |
 | `gold.pipeline_quality_metrics`, `gold.kafka_partition_progress` | As today | As today | Feed health, now also per message type. |
@@ -401,4 +406,5 @@ bronze.sports_events ──┬──► silver.match_events ──┬──► s
 
 `gold.odds_movement` (opening, closing, minimum and maximum price per outcome), `gold.settlement_reconciliation`
 (provider result vs the result from the final score), `gold.daily_match_kpis` (matches, goals, void rate,
-suspension share).
+suspension share), `gold.var_kpis` (reviews and overturn rate per subject and competition), `gold.player_stats`
+(goals, assists, cards per player).

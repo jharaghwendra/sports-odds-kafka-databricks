@@ -444,25 +444,52 @@ company.
 - **Envelope** on every message: `event_id`, `event_type`, `message_type`, `schema_version`, `fixture_id`,
   `provider_event_time`, `producer_sequence`. The Kafka key stays `fixture_id`, and `producer_sequence` keeps
   its meaning (DD-15): +1 for every message of a fixture, across both topics.
-- **Live-game topic**, two message types:
+- **Live-game topic**, three message types:
 
   | `message_type` | Carries | Sent |
   |---|---|---|
-  | `match_snapshot` | The **full** match state: teams, competition, `knockout`, scheduled start, `stage`, `match_minute`, `stoppage_minute`, `score`, `period_scores`, `penalty_score` (only once a shootout has started), `stats` (yellow cards, red cards, corners per team), `scout_connected`, and `incidents`: every incident so far that was not deleted, with corrections applied | Before kick-off (`snapshot_reason = pre_match`), at every stage change (`stage_change`) and as a re-send (`recovery`: at any time, after a feed-health problem and after the scout reconnects) |
-  | `match_change` | **One changed field group**: `change_type` plus `value`, and for a counted change the **incident** that caused it | Between snapshots, for every change |
+  | `match_snapshot` | The **full** match state: teams, competition, `knockout`, `coverage_level`, scheduled start, `weather`, `pitch_condition`, `attendance` and `kick_off_side` (from kick-off), `stage` (with `interruption_reason` while interrupted), `match_minute`, `stoppage_minute`, `added_minutes` (once announced), `score`, `period_scores`, `penalty_score` (only once a shootout has started), `stats`, `scout_connected`, and `incidents`: every incident so far that was not deleted, with corrections applied | Before kick-off (`snapshot_reason = pre_match`), at every stage change between periods (`stage_change`) and as a re-send (`recovery`: at any time, after a feed-health problem and after the scout reconnects) |
+  | `match_change` | **One changed field group**: `change_type` plus `value`, and for a counted change the **incident** that caused it; or one new incident that changes no total | Between snapshots, for every change |
+  | `lineup` | Both squads: per player `player_id`, `name`, `shirt_number`, `position` (`goalkeeper`, `defender`, `midfielder`, `forward`) and `starter` (true for the starting eleven, false for a substitute) | Once, right after the pre-match snapshot |
 
-  Change types and their `value`: `match_clock` (`match_minute`, `stoppage_minute`), `score` (`home`, `away`,
-  and `period_scores`, because a goal changes both), `yellow_cards`, `red_cards`, `corners`, `penalty_score`
-  (`home`, `away`), `stage` (`stage`, for an interruption between snapshots), `scout_connection`
-  (`scout_connected`).
-- **Incidents.** Every goal, card, corner and scored penalty is an incident: `incident_id` (stable: the same
-  when re-sent, corrected or deleted), `incident_type`, `side`, `match_clock` (running match time `54:12`,
-  through stoppage time) and `recorded_at` (when it was entered at the source). A counted change carries its
-  incident together with the new totals. Two change types act on an incident sent earlier:
-  - `incident_update`, a **correction**: the same incident re-sent with details added later (the `player`:
-    name and shirt number), with no `value`. It replaces the earlier version; it is not a new incident.
-  - `incident_deleted`, a **deletion**: `deleted_incident` (as it was) plus the corrected totals of its field
-    group in `value`. A goal VAR cancels and a card entered by mistake are deleted this way.
+  Change types and their `value`: `match_clock` (`match_minute`, `stoppage_minute`), `added_time`
+  (`added_minutes`, announced when the clock reaches the end of a period), `score` (`home`, `away`, and
+  `period_scores`, because a goal changes both), `yellow_cards`, `red_cards`, `corners`, `penalty_score`
+  (`home`, `away`), `team_stats` (deep coverage only: `shots_on_target`, `shots_off_target`,
+  `dangerous_attacks`, `possession`), `stage` (`stage`, plus `interruption_reason` when play stops:
+  `water_break`, `injury`, `weather`, `crowd_trouble`, `technical`, `other`), `scout_connection`
+  (`scout_connected`), and `incident_added` (no `value`).
+- **Coverage level.** `basic` matches carry goals, cards and corners only. `deep` matches also carry shots on and
+  off target, dangerous attacks and possession, in `stats` and in a `team_stats` change every minute. A stat that
+  a match does not cover is **absent, never 0**, so Silver and Gold store NULL for it: "no data" must not read as
+  "no shots".
+- **Incidents.** Everything that happens on the pitch is an incident: `incident_id` (stable: the same when
+  re-sent, corrected or deleted), `incident_type`, `side`, `match_clock` (running match time `54:12`, through
+  stoppage time) and `recorded_at` (when it was entered at the source). Players are referred to by
+  `player_id`, `name` and `shirt_number`; the `player_id` joins the lineup.
+
+  | Incident type | Sent as | Extra fields |
+  |---|---|---|
+  | `goal` | `score` | `goal_type` (`shot`, `header`, `free_kick`, `penalty`, `own_goal`) and `assist`, usually added by a correction; for an own goal `side` is the team it counts for and `player` is from the other team |
+  | `yellow_card` | `yellow_cards` | |
+  | `red_card`, `yellow_red_card` (a second yellow) | `red_cards`: both count as a red card | |
+  | `corner` | `corners` | |
+  | `shootout_scored` | `penalty_score` | `player` (the taker) |
+  | `shootout_missed`, `penalty_missed` | `incident_added` | `player` (the taker) |
+  | `penalty_awarded` | `incident_added` | `penalty_reason` (`foul`, `handball`) |
+  | `substitution` | `incident_added` | `player_out`, `player_in` |
+  | `var_review` | `incident_added` | `var_subject` (`goal`, `penalty`, `red_card`), `reviewed_incident_id` |
+  | `var_decision` | `incident_added` | `var_subject`, `var_outcome` (`confirmed`, `overturned`), `reviewed_incident_id` |
+
+  A counted change carries its incident together with the new totals. Two change types act on an incident sent
+  earlier:
+  - `incident_update`, a **correction**: the same incident re-sent with details added later (the `player`, and
+    for a goal its `goal_type` and `assist`), with no `value`. It replaces the earlier version; it is not a new
+    incident.
+  - `incident_deleted`, a **deletion**: `deleted_incident` (as it was), plus the corrected totals of its field
+    group in `value` when it was a counted incident. A card entered by mistake is deleted this way, and so is
+    whatever VAR overturns (a goal, a red card or an awarded penalty). An overturn is sent as a `var_decision`
+    first, then the deletion.
 - **Entry time vs. send time.** `recorded_at` is when the incident was entered; `provider_event_time` is when
   the message was sent. They are normally equal. While the scout is offline (`scout_connected = false`) the
   feed holds every change back and sends it on reconnect, so those messages arrive minutes after
@@ -473,13 +500,16 @@ company.
   still level `awaiting_penalties`, `penalties`, `ended_after_penalties`. `period_scores` has periods 1 and 2
   (the halves) and 3 and 4 (the halves of extra time); penalties are not a period. `score` counts every goal of
   periods 1 to 4, never penalties. The clock shows 45:00 as minute 45 and 46:00 as 45+1 (`match_minute` 45,
-  `stoppage_minute` 1); in extra time it runs from 90 to 120.
+  `stoppage_minute` 1); in extra time it runs from 90 to 120. A temporary interruption is sent as two `stage`
+  changes, `interrupted` (with its reason) and back to the stage of the period; the match clock does not move
+  while play is interrupted. An abandoned match is interrupted first (reason `weather`), then a snapshot with
+  `abandoned` follows.
 - **Live-odds topic**, three message types:
 
   | `message_type` | Carries |
   |---|---|
   | `odds_change` | All markets of the fixture in one message. Per market: `market_id`, `market_type`, `specifiers`, `market_status` (`active`, `suspended`, `closed`) and its outcomes with prices |
-  | `bet_stop` | Suspends all markets of the fixture (`market_group = all`), with a `reason`: `possible_goal` (a dangerous attack, often without a goal), `goal`, `red_card`, `var_review`, `penalty_shootout`, `match_interrupted`, `feed_health` (the data cannot be trusted right now: scout offline or a delivery problem; not about the match). Markets stay suspended until the next `odds_change` |
+  | `bet_stop` | Suspends all markets of the fixture (`market_group = all`), with a `reason`: `possible_goal` (a dangerous attack, often without a goal), `goal`, `red_card`, `penalty` (awarded during play), `var_review`, `penalty_shootout`, `match_interrupted`, `feed_health` (the data cannot be trusted right now: scout offline or a delivery problem; not about the match). Markets stay suspended until the next `odds_change` |
   | `bet_settlement` | Per market and outcome: `result` `won`, `lost` or `void`; `settlement_scope`: `half_time`, `full_time`, `after_extra_time`, `after_penalties` or `abandoned` |
 
 - **Markets** (10 markets, 23 outcomes):
@@ -502,9 +532,10 @@ company.
 - Prices stay above 1.0 while a market is suspended or closed (DD-08): the last offered price is kept.
 - **Contracts:** [`livegame-event.v2.schema.json`](../schemas/livegame-event.v2.schema.json) and
   [`liveodds-event.v2.schema.json`](../schemas/liveodds-event.v2.schema.json), with examples of every message
-  type (including a penalty shootout, a correction, a deletion and a scout disconnect) in
+  type and every change type (including a lineup, a penalty shootout, a correction, a deletion, a VAR review and
+  decision, a substitution, an interruption and a scout disconnect) in
   [`schemas/examples/v2/`](../schemas/examples/v2/). Contract tests check that every example passes and that
-  38 broken copies of the examples fail.
+  67 broken copies of the examples fail.
 - The pattern of full messages, deltas, corrections and deletions follows how live data providers document their
   match feeds; the names and fields here are our own.
 
@@ -515,7 +546,9 @@ company.
 - Some rules are too costly to express in JSON Schema and become Silver rules in Phase 8c: an outcome must
   belong to its market type (`over` only on `total` / `ht_total`), a settlement needs exactly one `won` per
   market that is not void, the score must equal the sum of the period scores, a snapshot's incidents must add
-  up to its totals, and an `incident_update` or `incident_deleted` must refer to an incident already received.
+  up to its totals, an `incident_update` or `incident_deleted` must refer to an incident already received, a
+  `var_decision` must follow a `var_review` of the same incident, every `player_id` must be in the fixture's
+  lineup (on the other team for an own goal), and possession must add up to 100.
 - Fewer but larger odds messages: one `odds_change` per update instead of one message per selection.
 - Feed handlers often publish one changed field per message. This contract sends both field-level changes and
   full snapshots, so the pipeline must merge partial updates and can still recover from a lost message.
@@ -552,12 +585,16 @@ Silver's job; every Gold table then reads the same merged state.
   starting from the stored state, and appended to `silver.match_state`. AUTO CDC was ruled out: it orders whole
   rows, so a late message could not update only the groups it is newer for (rule 3).
 - **Incidents** get their own table, `silver.match_incidents`, one row per `incident_id`, merged with `MERGE` on
-  `incident_id` and the sequence: a counted change inserts the incident, `incident_update` updates it (the
-  player), `incident_deleted` marks it deleted (soft delete: `is_deleted`, `deleted_at`, so Gold can count
-  deletions). A snapshot lists the complete set: an incident missing from a newer snapshot is marked deleted,
-  and one missing from Silver is inserted, so a lost change is repaired here too. A correction or deletion that
-  arrives before its incident (reordered) waits as a row with only the newer fields set, and the incident's
-  fields fill in when it arrives (rule 3 per field).
+  `incident_id` and the sequence: a counted change or `incident_added` inserts the incident, `incident_update`
+  updates it (the player, goal type and assist), `incident_deleted` marks it deleted (soft delete: `is_deleted`,
+  `deleted_at`, so Gold can count deletions and VAR overturns). A snapshot lists the complete set: an incident
+  missing from a newer snapshot is marked deleted, and one missing from Silver is inserted, so a lost change is
+  repaired here too. A correction or deletion that arrives before its incident (reordered) waits as a row with
+  only the newer fields set, and the incident's fields fill in when it arrives (rule 3 per field).
+- **Lineups** go to `silver.match_lineups`, one row per fixture and `player_id` (position, shirt number,
+  starter). Squads are stable per team, so Gold can build a player dimension from them.
+- **Team stats** (`team_stats` changes and the deep stats of a snapshot) are one more field group of
+  `silver.match_state`. For a `basic` match its columns stay NULL.
 - The odds topic needs no merge: an `odds_change` already holds every market, and `bet_stop` and
   `bet_settlement` are events in their own right. Silver keeps them as `odds_change_outcomes` (one row per
   outcome), `bet_stops` and `bet_settlement_outcomes`.
@@ -661,8 +698,27 @@ length: stoppage time, and in cup matches extra time and penalties.
 - **Prices** come from a Poisson goal model: the chance of every final score, from the current score and the
   minutes left, prices every market with a 5% margin. Price and settlement use the same rule per outcome, so they
   never disagree. A market whose outcome is already certain (over 1.5 after two goals) is suspended.
-- **Incidents** get an ID when they happen; the player of a goal or card is added 30 to 90 s later as a
-  correction. About four times a match, a dangerous attack stops bets (`possible_goal`) without a goal.
+- **Incidents** get an ID when they happen; the player of a goal or card (and a goal's type and assist) is added
+  30 to 90 s later as a correction. About four times a match, a dangerous attack stops bets (`possible_goal`)
+  without a goal.
+- **Players.** Each team has a fixed synthetic squad of 18 (built from the team name, so the same team has the
+  same `player_id`s in every run), sent as a `lineup` before kick-off. The producer tracks who is on the pitch:
+  a forward scores more often than a defender, a sent-off player leaves, a second yellow goes to a player who is
+  already booked, and 3 to 5 substitutions per team come between minutes 55 and 85, in 2 or 3 windows
+  (sometimes one at half time, one more in extra time).
+- **More match events**, at rates per match:
+  - a penalty (about 0.27): `bet_stop(penalty)` and `penalty_awarded`, the kick a minute later, scored 78% of
+    the time (a goal with `goal_type = penalty`) or `penalty_missed`;
+  - VAR: reviews 10% of goals (and every goal it cancels), 15% of straight red cards and 25% of penalties, as a
+    `var_review` and a `var_decision` about a minute later; an overturned incident is then deleted;
+  - an interruption (`--interruption-rate`, 0.15 of matches): `bet_stop(match_interrupted)`, stage
+    `interrupted` with a reason, play goes on 2 to 6 minutes later with the clock where it stopped;
+  - added time is announced when the clock reaches 45:00 or 90:00 (`added_time`), and the referee plays up to
+    45 seconds beyond it;
+  - in a shootout, every kick is an incident with its taker, scored or missed.
+- **Coverage and context.** Half of the matches have deep coverage (`--deep-coverage-rate`): they count shots,
+  dangerous attacks and possession and send them every minute. Each match draws its weather, pitch condition,
+  attendance and kick-off team.
 - **Scenarios** that are valid data but test the pipeline, listed in the `synthetic-fault` header like the
   invalid faults:
 
@@ -681,8 +737,10 @@ length: stoppage time, and in cup matches extra time and penalties.
   and reordered records are sent as soon as their turn comes.
 
 **Consequences.**
-- About 700 to 900 messages per match (most of them `odds_change`, about 2.5 KB each): about 3,000 messages and
-  7 MB for the default 4 matches.
+- About 700 to 1,000 messages per match (most of them `odds_change`, about 2.5 KB each; a deep-coverage match
+  adds about 95 `team_stats` changes): about 3,300 messages and 8 MB for the default 4 matches.
+- The lakehouse gets a player dimension, VAR and penalty facts, substitutions, interruptions with a reason and
+  team stats for half of the matches, all from the same two topics.
 - With `--speed` above 1, event times run ahead of the wall clock. That is fine for the lakehouse, which measures
   lateness and latency on Kafka time (DD-12).
 - The Databricks jobs run on a schedule (DD-24), so a paced run shows up on the dashboard in steps, as of the last

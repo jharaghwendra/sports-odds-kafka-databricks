@@ -11,7 +11,7 @@ Faults are applied in this order:
 Every faulted record lists its faults in ``record.faults``. The publisher sends
 them as the Kafka header ``synthetic-fault``, so tests can compare what was
 injected with what the pipeline detected. The payload itself is never marked.
-The simulator's scenarios (goal_cancelled, recovery_snapshot, abandoned) use the
+The simulator's scenarios (goal_cancelled, recovery_snapshot, abandoned, ...) use the
 same list, but those records are valid.
 """
 
@@ -26,6 +26,7 @@ from producer.records import OutgoingRecord
 # Invalid faults per message type: the common ones fit every message, the others only their own type.
 COMMON_INVALID_FAULTS = ("missing_fixture_id", "wrong_schema_version", "invalid_json")
 LIVEGAME_INVALID_FAULTS = ("negative_clock", "unknown_stage")
+LINEUP_INVALID_FAULTS = ("unknown_position",)
 ODDS_CHANGE_INVALID_FAULTS = ("non_positive_price",)
 BET_STOP_INVALID_FAULTS = ("unknown_bet_stop_reason",)
 BET_SETTLEMENT_INVALID_FAULTS = ("unknown_settlement_result",)
@@ -78,7 +79,9 @@ def invalid_faults_for(payload: dict) -> list[str]:
     possible_faults = list(COMMON_INVALID_FAULTS)
     message_type = payload["message_type"]
 
-    if payload["event_type"] == "livegame":
+    if message_type == "lineup":
+        possible_faults.extend(LINEUP_INVALID_FAULTS)
+    elif payload["event_type"] == "livegame":
         possible_faults.extend(LIVEGAME_INVALID_FAULTS)
     elif message_type == "odds_change":
         possible_faults.extend(ODDS_CHANGE_INVALID_FAULTS)
@@ -117,6 +120,8 @@ def make_invalid(record: OutgoingRecord, rng: Random) -> str:
         else:
             payload["change_type"] = "stage"
             payload["value"] = {"stage": "unknown"}
+    elif fault_name == "unknown_position":
+        payload["home_players"][0]["position"] = "sweeper"
     elif fault_name == "non_positive_price":
         payload["markets"][0]["outcomes"][0]["price"] = 0.0
     elif fault_name == "unknown_bet_stop_reason":

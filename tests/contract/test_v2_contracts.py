@@ -1,7 +1,7 @@
 """Contract tests for schema version 2.0 (DD-21).
 
 Every example message in schemas/examples/v2/ must pass its topic's JSON Schema, and every broken copy of
-an example must fail it. The producer moves to version 2.0 in Phase 8b; these tests pin the contract first.
+an example must fail it.
 """
 
 from __future__ import annotations
@@ -29,7 +29,15 @@ EXAMPLE_FILES = [
     "match_change_incident_update.json",
     "match_change_incident_deleted.json",
     "match_change_scout_connection.json",
+    "match_change_substitution.json",
+    "match_change_var_review.json",
+    "match_change_var_decision.json",
+    "match_change_penalty_awarded.json",
+    "match_change_added_time.json",
+    "match_change_team_stats.json",
+    "match_change_interrupted.json",
     "match_snapshot_penalties.json",
+    "lineup.json",
     "odds_change.json",
     "bet_stop.json",
     "bet_settlement.json",
@@ -218,7 +226,126 @@ def scout_connection_with_extra_value(message: dict) -> None:
 
 
 def unknown_incident_field(message: dict) -> None:
-    message["incident"]["assist"] = "someone"
+    message["incident"]["comment"] = "not in the contract"
+
+
+def assist_on_shootout_kick(message: dict) -> None:
+    message["incident"]["assist"] = {"player_id": "pl-05-10", "name": "Dan Ruiz", "shirt_number": 10}
+
+
+def goal_type_on_card(message: dict) -> None:
+    message["incident"]["goal_type"] = "header"
+
+
+def player_without_id(message: dict) -> None:
+    del message["incident"]["player"]["player_id"]
+
+
+def unknown_goal_type(message: dict) -> None:
+    message["incident"]["goal_type"] = "bicycle_kick"
+
+
+def snapshot_without_weather(message: dict) -> None:
+    del message["weather"]
+
+
+def snapshot_without_coverage_level(message: dict) -> None:
+    del message["coverage_level"]
+
+
+def deep_snapshot_without_shots(message: dict) -> None:
+    del message["stats"]["shots_on_target"]
+
+
+def basic_snapshot_with_possession(message: dict) -> None:
+    message["stats"]["possession"] = {"home": 50, "away": 50}
+
+
+def possession_above_100(message: dict) -> None:
+    message["stats"]["possession"]["home"] = 101
+
+
+def interrupted_snapshot_without_reason(message: dict) -> None:
+    message["stage"] = "interrupted"
+
+
+def lineup_with_unknown_position(message: dict) -> None:
+    message["home_players"][0]["position"] = "sweeper"
+
+
+def lineup_with_ten_players(message: dict) -> None:
+    message["away_players"] = message["away_players"][:10]
+
+
+def lineup_player_without_starter_flag(message: dict) -> None:
+    del message["home_players"][3]["starter"]
+
+
+def substitution_without_player_in(message: dict) -> None:
+    del message["incident"]["player_in"]
+
+
+def substitution_with_player(message: dict) -> None:
+    message["incident"]["player"] = message["incident"]["player_out"]
+
+
+def var_review_without_reviewed_incident(message: dict) -> None:
+    del message["incident"]["reviewed_incident_id"]
+
+
+def var_review_with_outcome(message: dict) -> None:
+    message["incident"]["var_outcome"] = "confirmed"
+
+
+def var_decision_without_outcome(message: dict) -> None:
+    del message["incident"]["var_outcome"]
+
+
+def var_field_on_penalty(message: dict) -> None:
+    message["incident"]["var_subject"] = "penalty"
+
+
+def penalty_awarded_without_reason(message: dict) -> None:
+    del message["incident"]["penalty_reason"]
+
+
+def incident_added_with_value(message: dict) -> None:
+    message["value"] = {"home": 1, "away": 0}
+
+
+def incident_added_with_counted_incident(message: dict) -> None:
+    message["incident"]["incident_type"] = "corner"
+    del message["incident"]["penalty_reason"]
+
+
+def added_time_with_extra_value(message: dict) -> None:
+    message["value"]["match_minute"] = 45
+
+
+def team_stats_without_possession(message: dict) -> None:
+    del message["value"]["possession"]
+
+
+def team_stats_with_incident(message: dict) -> None:
+    message["incident"] = {
+        "incident_id": "x",
+        "incident_type": "corner",
+        "side": "home",
+        "match_clock": "54:00",
+        "recorded_at": "2026-12-29T16:11:00Z",
+    }
+
+
+def interruption_without_reason(message: dict) -> None:
+    del message["value"]["interruption_reason"]
+
+
+def unknown_interruption_reason(message: dict) -> None:
+    message["value"]["interruption_reason"] = "alien_landing"
+
+
+def resumed_stage_with_reason(message: dict) -> None:
+    message["value"]["stage"] = "second_half"
 
 
 BREAKING_CASES = [
@@ -260,6 +387,35 @@ BREAKING_CASES = [
     ("match_change_incident_deleted.json", deletion_without_deleted_incident),
     ("match_change_scout_connection.json", scout_connection_with_extra_value),
     ("match_change_penalty.json", unknown_incident_field),
+    ("match_change_penalty.json", assist_on_shootout_kick),
+    ("match_change_cards.json", goal_type_on_card),
+    ("match_change_incident_update.json", player_without_id),
+    ("match_change_incident_update.json", unknown_goal_type),
+    ("match_snapshot.json", snapshot_without_weather),
+    ("match_snapshot.json", snapshot_without_coverage_level),
+    ("match_snapshot.json", deep_snapshot_without_shots),
+    ("match_snapshot_penalties.json", basic_snapshot_with_possession),
+    ("match_snapshot.json", possession_above_100),
+    ("match_snapshot.json", interrupted_snapshot_without_reason),
+    ("lineup.json", lineup_with_unknown_position),
+    ("lineup.json", lineup_with_ten_players),
+    ("lineup.json", lineup_player_without_starter_flag),
+    ("lineup.json", wrong_schema_version),
+    ("match_change_substitution.json", substitution_without_player_in),
+    ("match_change_substitution.json", substitution_with_player),
+    ("match_change_var_review.json", var_review_without_reviewed_incident),
+    ("match_change_var_review.json", var_review_with_outcome),
+    ("match_change_var_decision.json", var_decision_without_outcome),
+    ("match_change_penalty_awarded.json", var_field_on_penalty),
+    ("match_change_penalty_awarded.json", penalty_awarded_without_reason),
+    ("match_change_penalty_awarded.json", incident_added_with_value),
+    ("match_change_penalty_awarded.json", incident_added_with_counted_incident),
+    ("match_change_added_time.json", added_time_with_extra_value),
+    ("match_change_team_stats.json", team_stats_without_possession),
+    ("match_change_team_stats.json", team_stats_with_incident),
+    ("match_change_interrupted.json", interruption_without_reason),
+    ("match_change_interrupted.json", unknown_interruption_reason),
+    ("match_change_interrupted.json", resumed_stage_with_reason),
 ]
 
 
@@ -291,7 +447,18 @@ def test_examples_cover_every_message_type():
     for file_name in EXAMPLE_FILES:
         message = load_example(file_name)
         message_types.add(message["message_type"])
-    assert message_types == {"match_snapshot", "match_change", "odds_change", "bet_stop", "bet_settlement"}
+    assert message_types == {"match_snapshot", "match_change", "lineup", "odds_change", "bet_stop", "bet_settlement"}
+
+
+def test_examples_cover_every_change_type():
+    livegame_schema = load_json(SCHEMA_DIR / SCHEMA_FILES["livegame"])
+    every_change_type = set(livegame_schema["$defs"]["match_change"]["properties"]["change_type"]["enum"])
+    change_types = set()
+    for file_name in EXAMPLE_FILES:
+        message = load_example(file_name)
+        if message["message_type"] == "match_change":
+            change_types.add(message["change_type"])
+    assert change_types == every_change_type - {"red_cards", "corners"}  # same shape as yellow_cards
 
 
 def test_message_on_the_wrong_topic_schema_is_rejected():

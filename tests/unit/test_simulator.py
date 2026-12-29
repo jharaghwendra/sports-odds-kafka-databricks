@@ -115,7 +115,9 @@ def test_every_fixture_sends_every_message_type():
         message_types = set()
         for payload in payloads_of(records_for_fixture(RECORDS, f"fixture-{fixture_number:04d}")):
             message_types.add(payload["message_type"])
-        assert message_types == {"match_snapshot", "match_change", "odds_change", "bet_stop", "bet_settlement"}
+        livegame_types = {"match_snapshot", "match_change", "lineup"}
+        liveodds_types = {"odds_change", "bet_stop", "bet_settlement"}
+        assert message_types == livegame_types | liveodds_types
 
 
 # ---------- order and time ----------
@@ -171,7 +173,8 @@ def test_league_match_passes_through_every_stage_in_order():
 
 
 def test_match_clock_ticks_once_per_minute_including_stoppage_time():
-    """45 + 2 minutes in the first half give clock changes 1, 2 ... 45, 45+1 (46 ticks; 45+2 is the whistle)."""
+    """45 + 2 minutes in the first half give clock changes 1, 2 ... 45, 45+1 and, when the referee plays a few
+    seconds beyond the added time, 45+2 (the whistle sets the final 45+2)."""
     half_time_snapshot = None
     clock_changes_in_first_half = 0
     previous_clock = (0, 0)
@@ -188,7 +191,7 @@ def test_match_clock_ticks_once_per_minute_including_stoppage_time():
             clock_changes_in_first_half = clock_changes_in_first_half + 1
 
     stoppage = half_time_snapshot["stoppage_minute"]
-    assert clock_changes_in_first_half == 45 + stoppage - 1
+    assert clock_changes_in_first_half in (45 + stoppage - 1, 45 + stoppage)
     assert half_time_snapshot["match_minute"] == 45
 
 
@@ -268,6 +271,8 @@ def first_odds_change_after(payloads: list[dict], index: int) -> dict:
 
 
 def test_every_goal_is_preceded_by_a_bet_stop_and_reopened_a_minute_later():
+    """A goal from open play stops bets for "goal"; a penalty goal for "penalty" (or "var_review" when VAR
+    checked the penalty first)."""
     goals_checked = 0
 
     for fixture_number in (1, 2, 3, 4):
@@ -278,7 +283,7 @@ def test_every_goal_is_preceded_by_a_bet_stop_and_reopened_a_minute_later():
             index = goal[0]
             bet_stop = last_odds_message_before(payloads, index)
             assert bet_stop["message_type"] == "bet_stop"
-            assert bet_stop["reason"] == "goal"
+            assert bet_stop["reason"] in ("goal", "penalty", "var_review")
 
             reopening = first_odds_change_after(payloads, index)
             seconds_closed = (event_time(reopening) - event_time(bet_stop)).total_seconds()
@@ -663,12 +668,21 @@ def test_abandoned_match_voids_every_open_market():
 
 # ---------- incidents: IDs, corrections and deletions ----------
 
+# The incident types each change type can carry. incident_added carries the incidents that change no total.
 INCIDENT_CHANGE_TYPES = {
-    "score": "goal",
-    "yellow_cards": "yellow_card",
-    "red_cards": "red_card",
-    "corners": "corner",
-    "penalty_score": "penalty_scored",
+    "score": ("goal",),
+    "yellow_cards": ("yellow_card",),
+    "red_cards": ("red_card", "yellow_red_card"),
+    "corners": ("corner",),
+    "penalty_score": ("shootout_scored",),
+    "incident_added": (
+        "penalty_awarded",
+        "penalty_missed",
+        "shootout_missed",
+        "substitution",
+        "var_review",
+        "var_decision",
+    ),
 }
 EVERY_SCENARIO = SimulationSettings(
     knockout_rate=0.5,
@@ -686,6 +700,9 @@ def apply_to_incidents(incidents: list[dict], payload: dict) -> list[dict]:
     if payload["message_type"] == "match_snapshot":
         # Example: a snapshot replaces the list with its own, complete list
         return list(payload["incidents"])
+
+    if payload["message_type"] != "match_change":
+        return incidents  # a lineup carries no incidents
 
     change_type = payload["change_type"]
     result = []
@@ -755,8 +772,11 @@ def test_snapshot_incidents_add_up_to_its_totals():
         for side in ("home", "away"):
             assert counts.get("goal-" + side, 0) == payload["score"][side]
             assert counts.get("yellow_card-" + side, 0) == stats["yellow_cards"][side]
-            assert counts.get("red_card-" + side, 0) == stats["red_cards"][side]
+            red_cards = counts.get("red_card-" + side, 0) + counts.get("yellow_red_card-" + side, 0)
+            assert red_cards == stats["red_cards"][side]
             assert counts.get("corner-" + side, 0) == stats["corners"][side]
+            if "penalty_score" in payload:
+                assert counts.get("shootout_scored-" + side, 0) == payload["penalty_score"][side]
 
 
 def test_every_counted_change_carries_its_incident():
@@ -765,7 +785,7 @@ def test_every_counted_change_carries_its_incident():
     for payload in payloads_of_type(RECORDS, "match_change"):
         change_type = payload["change_type"]
         if change_type in INCIDENT_CHANGE_TYPES:
-            assert payload["incident"]["incident_type"] == INCIDENT_CHANGE_TYPES[change_type]
+            assert payload["incident"]["incident_type"] in INCIDENT_CHANGE_TYPES[change_type]
             changes_checked = changes_checked + 1
         else:
             assert "incident" not in payload or change_type == "incident_update"

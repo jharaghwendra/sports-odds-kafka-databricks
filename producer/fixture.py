@@ -22,6 +22,12 @@ def zero_counts() -> dict[str, int]:
     return {"home": 0, "away": 0}
 
 
+def even_possession() -> dict[str, int]:
+    """Possession before kick-off."""
+    # Example: even_possession() returns {"home": 50, "away": 50}
+    return {"home": 50, "away": 50}
+
+
 @dataclass
 class FixtureState:
     """Everything we remember about one match while simulating it."""
@@ -34,8 +40,23 @@ class FixtureState:
     home_goal_rate: float  # expected goals per 90 minutes
     away_goal_rate: float
     scheduled_start: datetime  # kick-off time
-    stoppage_minutes: list[int]  # added minutes of period 1, 2, 3 and 4, drawn before the match
-    squads: dict = field(default_factory=dict)  # side -> list of (player name, shirt number); index 0 is the keeper
+    stoppage_minutes: list[int]  # added minutes announced for period 1, 2, 3 and 4, drawn before the match
+    extra_seconds: list[int] = field(default_factory=list)  # seconds played beyond the announced added time
+
+    # Match context, drawn before the match.
+    coverage_level: str = "basic"  # "deep" matches also send shots, dangerous attacks and possession
+    weather: str = "good"
+    pitch_condition: str = "good"
+    attendance: int = 0
+    kick_off_side: str = "home"
+
+    # Players. Each player is a dict: player_id, name, shirt_number, position, starter.
+    squads: dict = field(default_factory=dict)  # side -> all 18 players, starters first
+    on_pitch: dict = field(default_factory=dict)  # side -> players on the pitch now
+    bench: dict = field(default_factory=dict)  # side -> substitutes not used yet
+    booked: dict = field(default_factory=dict)  # side -> player_ids with a yellow card
+    hidden_details: dict = field(default_factory=dict)  # incident_id -> details sent later (player, goal type)
+    substitution_plan: list[tuple[int, int, str]] = field(default_factory=list)  # (period, second, side)
 
     # Scenarios, drawn before the match. A period of None means the scenario does not happen.
     abandon_second: int | None = None  # second of the second half at which the match is abandoned
@@ -46,15 +67,24 @@ class FixtureState:
     disconnect_period: int | None = None  # the scout loses its connection in this period ...
     disconnect_second: int = 0
     disconnect_seconds: int = 0  # ... for this many seconds
+    interruption_period: int | None = None  # play is interrupted in this period ...
+    interruption_second: int = 0  # ... at this second (or the first calm second after it)
+    interruption_seconds: int = 0  # ... for this many seconds
+    interruption_reason: str = "other"
 
     stage: str = "not_started"
     match_minute: int = 0
     stoppage_minute: int = 0
+    added_minutes: int | None = None  # added time announced for the current period
     seconds_left_in_period: int = 0
     period_scores: list[dict] = field(default_factory=list)
     yellow_cards: dict = field(default_factory=zero_counts)
     red_cards: dict = field(default_factory=zero_counts)
     corners: dict = field(default_factory=zero_counts)
+    shots_on_target: dict = field(default_factory=zero_counts)  # deep coverage only, goals included
+    shots_off_target: dict = field(default_factory=zero_counts)
+    dangerous_attacks: dict = field(default_factory=zero_counts)
+    possession: dict = field(default_factory=even_possession)  # percent, home + away = 100
     penalties_started: bool = False
     penalty_score: dict = field(default_factory=zero_counts)
     qualified_side: str | None = None  # knockout only: "home" or "away" once the match is over
@@ -62,6 +92,7 @@ class FixtureState:
     clock_seconds: int = 0  # running match time in seconds (54:12 = 3252), through stoppage time
     incidents: list[dict] = field(default_factory=list)  # every incident not deleted, with corrections applied
     incident_count: int = 0  # incidents created so far; numbers the incident IDs
+    var_target_id: str | None = None  # the incident the video referee is reviewing
 
     markets_open: bool = True  # False after a bet_stop, until the markets reopen
     feed_problem: bool = False  # True during a feed-health problem: markets cannot reopen

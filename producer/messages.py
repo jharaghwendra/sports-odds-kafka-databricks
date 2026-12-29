@@ -1,4 +1,4 @@
-"""Build the bodies of the five contract 2.0 message types (DD-21) from the state of a fixture.
+"""Build the bodies of the six contract 2.0 message types (DD-21) from the state of a fixture.
 
 The envelope fields (event_id, event_type, message_type, schema_version, fixture_id, provider_event_time,
 producer_sequence) are added by the simulator when a message is sent. Every value is copied, so a message
@@ -51,15 +51,31 @@ def snapshot_body(fixture: FixtureState, snapshot_reason: str) -> dict:
         "sport": SPORT,
         "competition": fixture.competition,
         "knockout": fixture.knockout,
+        "coverage_level": fixture.coverage_level,
         "home_team": fixture.home_team,
         "away_team": fixture.away_team,
         "scheduled_start": time_text(fixture.scheduled_start),
-        "stage": fixture.stage,
-        "match_minute": fixture.match_minute,
-        "stoppage_minute": fixture.stoppage_minute,
-        "score": score,
-        "period_scores": copy.deepcopy(fixture.period_scores),
+        "weather": fixture.weather,
+        "pitch_condition": fixture.pitch_condition,
     }
+
+    if fixture.stage != "not_started":
+        body["attendance"] = fixture.attendance
+        body["kick_off_side"] = fixture.kick_off_side
+
+    body["stage"] = fixture.stage
+
+    if fixture.stage == "interrupted":
+        body["interruption_reason"] = fixture.interruption_reason
+
+    body["match_minute"] = fixture.match_minute
+    body["stoppage_minute"] = fixture.stoppage_minute
+
+    if fixture.added_minutes is not None:
+        body["added_minutes"] = fixture.added_minutes
+
+    body["score"] = score
+    body["period_scores"] = copy.deepcopy(fixture.period_scores)
 
     if fixture.penalties_started:
         body["penalty_score"] = dict(fixture.penalty_score)
@@ -69,6 +85,12 @@ def snapshot_body(fixture: FixtureState, snapshot_reason: str) -> dict:
         "red_cards": dict(fixture.red_cards),
         "corners": dict(fixture.corners),
     }
+
+    if fixture.coverage_level == "deep":
+        deep_stats = team_stats_value(fixture)
+        for stat_name in deep_stats:
+            body["stats"][stat_name] = deep_stats[stat_name]
+
     body["scout_connected"] = fixture.scout_connected
     body["incidents"] = copy.deepcopy(fixture.incidents)
 
@@ -76,12 +98,23 @@ def snapshot_body(fixture: FixtureState, snapshot_reason: str) -> dict:
     return body
 
 
-# Which counter each incident type changes (a goal changes the score, which has its own value shape).
+def lineup_body(fixture: FixtureState) -> dict:
+    """Both teams' players: the starting eleven and the substitutes."""
+    # Example: {"home_players": [{"player_id": "pl-01-01", "position": "goalkeeper", "starter": True, ...}, ...], ...}
+    return {
+        "home_players": copy.deepcopy(fixture.squads["home"]),
+        "away_players": copy.deepcopy(fixture.squads["away"]),
+    }
+
+
+# Which counter each counted incident type changes (a goal changes the score, which has its own value shape).
+# Every other incident type changes no total and is sent as change_type "incident_added".
 COUNTER_OF_INCIDENT = {
     "yellow_card": "yellow_cards",
     "red_card": "red_cards",
+    "yellow_red_card": "red_cards",
     "corner": "corners",
-    "penalty_scored": "penalty_score",
+    "shootout_scored": "penalty_score",
 }
 
 
@@ -155,12 +188,19 @@ def counter_value(fixture: FixtureState, counter_name: str) -> dict:
 
 
 def incident_change_body(fixture: FixtureState, incident: dict) -> dict:
-    """The change an incident causes: the new totals of its field group, plus the incident itself."""
-    if incident["incident_type"] == "goal":
+    """The change an incident causes: the new totals of its field group, plus the incident itself.
+
+    An incident that changes no total (a substitution, a VAR review, ...) is sent as "incident_added".
+    """
+    incident_type = incident["incident_type"]
+
+    if incident_type == "goal":
         body = change_body("score", score_value(fixture))
-    else:
-        counter_name = COUNTER_OF_INCIDENT[incident["incident_type"]]
+    elif incident_type in COUNTER_OF_INCIDENT:
+        counter_name = COUNTER_OF_INCIDENT[incident_type]
         body = change_body(counter_name, counter_value(fixture, counter_name))
+    else:
+        body = {"change_type": "incident_added"}
 
     body["incident"] = copy.deepcopy(incident)
 
@@ -175,19 +215,50 @@ def incident_update_body(incident: dict) -> dict:
 
 
 def incident_deleted_body(fixture: FixtureState, incident: dict) -> dict:
-    """An incident taken back: the deleted incident and the corrected totals of its field group."""
-    if incident["incident_type"] == "goal":
-        value = score_value(fixture)
-    else:
-        value = counter_value(fixture, COUNTER_OF_INCIDENT[incident["incident_type"]])
+    """An incident taken back: the deleted incident, plus the corrected totals of its field group when it
+    was a counted incident (a deleted penalty_awarded changes no total, so it has no value)."""
+    body = {"change_type": "incident_deleted", "deleted_incident": copy.deepcopy(incident)}
+    incident_type = incident["incident_type"]
+
+    if incident_type == "goal":
+        body["value"] = score_value(fixture)
+    elif incident_type in COUNTER_OF_INCIDENT:
+        body["value"] = counter_value(fixture, COUNTER_OF_INCIDENT[incident_type])
 
     # Example: {"change_type": "incident_deleted", "deleted_incident": {...}, "value": {"home": 1, "away": 0, ...}}
-    return {"change_type": "incident_deleted", "deleted_incident": copy.deepcopy(incident), "value": value}
+    return body
 
 
-def stage_change_body(stage: str) -> dict:
-    # Example: stage_change_body("interrupted") returns {"change_type": "stage", "value": {"stage": "interrupted"}}
-    return change_body("stage", {"stage": stage})
+def stage_change_body(stage: str, interruption_reason: str | None = None) -> dict:
+    """A stage change; an interruption also says why play stopped."""
+    value = {"stage": stage}
+
+    if interruption_reason is not None:
+        value["interruption_reason"] = interruption_reason
+
+    # Example: stage_change_body("interrupted", "injury") returns {"change_type": "stage", "value": {...}}
+    return change_body("stage", value)
+
+
+def added_time_body(added_minutes: int) -> dict:
+    # Example: added_time_body(4) returns {"change_type": "added_time", "value": {"added_minutes": 4}}
+    return change_body("added_time", {"added_minutes": added_minutes})
+
+
+def team_stats_value(fixture: FixtureState) -> dict:
+    """The deep-coverage totals: shots, dangerous attacks and possession."""
+    # Example: {"shots_on_target": {"home": 3, "away": 1}, ..., "possession": {"home": 56, "away": 44}}
+    return {
+        "shots_on_target": dict(fixture.shots_on_target),
+        "shots_off_target": dict(fixture.shots_off_target),
+        "dangerous_attacks": dict(fixture.dangerous_attacks),
+        "possession": dict(fixture.possession),
+    }
+
+
+def team_stats_body(fixture: FixtureState) -> dict:
+    # Example: {"change_type": "team_stats", "value": {"shots_on_target": {...}, ...}}
+    return change_body("team_stats", team_stats_value(fixture))
 
 
 def scout_connection_body(connected: bool) -> dict:

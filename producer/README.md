@@ -27,31 +27,41 @@ Prerequisites: virtual environment active, project installed with `python -m pip
 
 | When | Live-game topic | Live-odds topic |
 |---|---|---|
-| Kick-off − 10 min | `match_snapshot` (`pre_match`) | `odds_change` every 2 minutes |
-| Kick-off | `match_snapshot` (`first_half`) | |
-| Every minute | `match_change` `match_clock` (45+2 = minute 45, stoppage 2) | |
+| Kick-off − 10 min | `match_snapshot` (`pre_match`: weather, pitch, coverage level), then `lineup` (18 players per team) | `odds_change` every 2 minutes |
+| Kick-off | `match_snapshot` (`first_half`), now with attendance and kick-off team | |
+| Every minute | `match_change` `match_clock` (45+2 = minute 45, stoppage 2); deep coverage also `team_stats` (shots, dangerous attacks, possession) | |
 | Every 5–15 s | | `odds_change`: all markets, Poisson prices, 5% margin |
 | Dangerous attack (~4 a match) | | `bet_stop` (`possible_goal`); markets reopen 20–40 s later, no goal |
 | Goal | `match_change` `score` + the goal **incident**, 3 s after the bet stop | `bet_stop` (`goal`); markets reopen 60 s later |
-| 30–90 s after a goal or card | `match_change` `incident_update`: the same incident with its player | |
-| VAR (sometimes) | goal deleted: `incident_deleted` with the corrected score | `bet_stop` (`var_review`) |
-| Red card | `match_change` `red_cards` + incident | `bet_stop` (`red_card`); markets reopen 45 s later |
+| 30–90 s after a goal or card | `match_change` `incident_update`: the same incident with its player (and a goal's type and assist) | |
+| VAR (10% of goals, 15% of straight reds, 25% of penalties) | `incident_added` `var_review`, then `var_decision` (`confirmed` / `overturned`); an overturned incident is then deleted with `incident_deleted` | `bet_stop` (`var_review`) |
+| Penalty (~0.27 a match) | `incident_added` `penalty_awarded` (foul / handball); a minute later a goal (`goal_type` `penalty`) or `penalty_missed` | `bet_stop` (`penalty`) |
+| Red card | `match_change` `red_cards` + incident (`red_card`, or `yellow_red_card` for a second yellow) | `bet_stop` (`red_card`); markets reopen 45 s later |
 | Yellow card, corner | `match_change` `yellow_cards` / `corners` + incident | |
-| 45 + stoppage | `match_snapshot` (`half_time`) | `odds_change` (half-time markets closed), `bet_settlement` (`half_time`) |
+| Minutes 55–85 | `incident_added` `substitution` (player out, player in), 3–5 per team | |
+| Interruption (15% of matches) | `stage` `interrupted` with a reason, 2–6 minutes later back to the period's stage; the clock waits | `bet_stop` (`match_interrupted`); markets reopen after |
+| 45:00 / 90:00 | `match_change` `added_time` (the minutes announced) | |
+| 45 + added time | `match_snapshot` (`half_time`) | `odds_change` (half-time markets closed), `bet_settlement` (`half_time`) |
 | 46th minute | `match_snapshot` (`second_half`) | |
-| 90 + stoppage | `match_snapshot` (`ended`) | `odds_change` (all closed), `bet_settlement` (`full_time`) |
+| 90 + added time | `match_snapshot` (`ended`) | `odds_change` (all closed), `bet_settlement` (`full_time`) |
 
 **Knockout matches** (`knockout: true`, competition "Synthetic Cup") that are level after 90 minutes settle the
 90-minute markets as a draw, then play 2 × 15 minutes of extra time in which only `to_qualify` is offered. If
-still level: `bet_stop` (`penalty_shootout`), a shootout with a `penalty_score` change per goal (5 kicks each,
-then sudden death), and `bet_settlement` (`after_penalties`). A match decided in extra time settles
+still level: `bet_stop` (`penalty_shootout`), a shootout in which every kick is an incident with its taker
+(`shootout_scored` with a `penalty_score` change, or `shootout_missed`; 5 kicks each, then sudden death), and
+`bet_settlement` (`after_penalties`). A match decided in extra time settles
 `after_extra_time`.
 
-Every **incident** (goal, card, corner, scored penalty) has a stable `incident_id`, the match clock it happened at
-(`54:12`) and the time it was entered (`recorded_at`). Every **snapshot** lists all incidents so far that were not
-deleted, so a consumer can always repair its state from the latest snapshot.
+Every **incident** (goals, cards, corners, penalties, shootout kicks, substitutions, VAR reviews and decisions)
+has a stable `incident_id`, the match clock it happened at (`54:12`) and the time it was entered (`recorded_at`).
+Players are referred to by `player_id`, which joins the lineup. Every **snapshot** lists all incidents so far
+that were not deleted, so a consumer can always repair its state from the latest snapshot.
 
-Typical volume: 700–900 messages per match, so the default 4 matches give about **3,000 messages** (≈7 MB).
+**Squads** are fixed per team (18 synthetic players, built from the team name), so the same team has the same
+`player_id`s in every run. **Coverage:** half of the matches are `deep` and also send shots, dangerous attacks
+and possession; a `basic` match leaves those stats out (absent, not 0).
+
+Typical volume: 700–1,000 messages per match, so the default 4 matches give about **3,300 messages** (≈8 MB).
 
 ## Options at a glance
 
@@ -63,6 +73,8 @@ Typical volume: 700–900 messages per match, so the default 4 matches give abou
 | `--start-time` | ISO-8601 UTC | see below | Event time of the first message (the pre-match snapshot) |
 | `--fixture-prefix` | text | `fx-<start time>` | Start of every fixture ID; unique per run by default (DD-18) |
 | `--knockout-rate` | rate 0–1 | `0.5` | Share of cup matches (extra time and penalties possible) |
+| `--deep-coverage-rate` | rate 0–1 | `0.5` | Share of matches with deep coverage (shots, dangerous attacks, possession) |
+| `--interruption-rate` | rate 0–1 | `0.15` | Share of matches with a temporary interruption (water break, injury, ...) |
 | `--goal-cancel-rate` | rate 0–1 | `0.05` | Share of goals deleted by VAR |
 | `--card-delete-rate` | rate 0–1 | `0.03` | Share of yellow cards entered by mistake and deleted |
 | `--recovery-rate` | rate 0–1 | `0` | Share of matches that get a recovery snapshot |
@@ -153,12 +165,14 @@ the `synthetic-fault` header, so a test can check what the pipeline did with the
 | Scenario | Option | What happens | Header value |
 |---|---|---|---|
 | Knockout match | `--knockout-rate` | A level match goes to extra time and penalties; `to_qualify` is offered | (none) |
-| Goal cancelled | `--goal-cancel-rate` | `bet_stop(var_review)`, then `incident_deleted` for the goal, with the corrected score | `goal_cancelled` |
+| Deep coverage | `--deep-coverage-rate` | `team_stats` every minute and the deep stats in every snapshot | (none) |
+| Interruption | `--interruption-rate` | `bet_stop(match_interrupted)`, stage `interrupted` with a reason, play goes on 2–6 minutes later | (none) |
+| Goal cancelled | `--goal-cancel-rate` | `bet_stop(var_review)` and a `var_review`, then a `var_decision` (`overturned`) and `incident_deleted` for the goal, with the corrected score | `goal_cancelled` |
 | Card deleted | `--card-delete-rate` | A yellow card entered by mistake: `incident_deleted` 1–2 minutes later | `card_deleted` |
 | Recovery | `--recovery-rate` | A full `match_snapshot` (`recovery`) is re-sent in the middle of a half | `recovery_snapshot` |
 | Feed health | `--feed-health-rate` | `bet_stop(feed_health)` for 30–60 s (not about the match), then a recovery snapshot and new prices | `feed_health` |
 | Scout offline | `--scout-disconnect-rate` | `scout_connection` false and `bet_stop(feed_health)`; for 2–5 minutes nothing is sent; on reconnect the held changes arrive late (old `recorded_at` and `match_clock`), then a recovery snapshot and new prices | `scout_disconnected`, `sent_after_reconnect` |
-| Abandoned | `--abandon-rate` | `bet_stop(match_interrupted)`, stage `interrupted`, then `abandoned`: every open market is void | `abandoned` |
+| Abandoned | `--abandon-rate` | `bet_stop(match_interrupted)`, stage `interrupted` (reason `weather`), then `abandoned`: every open market is void | `abandoned` |
 
 ```powershell
 python -m producer --dry-run --seed 42 --knockout-rate 1 --recovery-rate 0.5 --feed-health-rate 0.5 `
@@ -184,8 +198,9 @@ Breaks some records so they fail the contract. The pipeline must quarantine them
 | `missing_fixture_id` | every message | Business key removed |
 | `wrong_schema_version` | every message | `schema_version` = `0.9` |
 | `invalid_json` | every message | Message text cut in half, so it can't be parsed |
-| `negative_clock` | live-game | `match_minute` = -1 (a change becomes a `match_clock` change) |
-| `unknown_stage` | live-game | `stage` = `unknown` (a change becomes a `stage` change) |
+| `negative_clock` | `match_snapshot`, `match_change` | `match_minute` = -1 (a change becomes a `match_clock` change) |
+| `unknown_stage` | `match_snapshot`, `match_change` | `stage` = `unknown` (a change becomes a `stage` change) |
+| `unknown_position` | `lineup` | First home player's `position` = `sweeper` |
 | `non_positive_price` | `odds_change` | First price = 0.0 |
 | `unknown_bet_stop_reason` | `bet_stop` | `reason` = `unknown` |
 | `unknown_settlement_result` | `bet_settlement` | First `result` = `unknown` |
@@ -271,6 +286,7 @@ Read from `.env` (git-ignored). Command-line options take precedence.
 |---|---|
 | [`simulator.py`](simulator.py) | The match timeline, second by second, and the message envelope |
 | [`fixture.py`](fixture.py) | The state of one match, and helpers such as the score per period and the minutes left |
+| [`players.py`](players.py) | The squads, the players on the pitch, who scores or is booked, substitutions |
 | [`messages.py`](messages.py) | Builds the body of each message type from the match state |
 | [`markets.py`](markets.py) | The markets, the Poisson pricing and the settlement rules |
 | [`faults.py`](faults.py) | Invalid records, duplicates, late and reordered records |
