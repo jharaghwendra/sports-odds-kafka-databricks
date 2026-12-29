@@ -1,0 +1,21 @@
+{
+  "event_id": "5d0c6a52-8f0e-4f47-9a37-1b1f1d6b2a10",
+  "event_type": "liveodds",
+  "message_type": "bet_settlement",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T150000-0002",
+  "provider_event_time": "2026-12-29T17:37:01Z",
+  "producer_sequence": 213,
+  "settlement_scope": "after_penalties",
+  "markets": [
+    {
+      "market_id": "fx-20261229T150000-0002-to_qualify",
+      "market_type": "to_qualify",
+      "specifiers": {},
+      "outcomes": [
+        {"outcome_id": "fx-20261229T150000-0002-to_qualify-home", "outcome": "home", "result": "won"},
+        {"outcome_id": "fx-20261229T150000-0002-to_qualify-away", "outcome": "away", "result": "lost"}
+      ]
+    }
+  ]
+}

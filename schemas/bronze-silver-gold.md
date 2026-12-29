@@ -3,6 +3,11 @@
 Table-level specification for the lakehouse. The reasoning behind each choice is in
 [`../docs/design-decisions.md`](../docs/design-decisions.md) (referenced as DD-nn below).
 
+> **Contract 2.0 in progress (Phase 8).** The sections below describe the tables of Phases 3 to 7 (contract 1.0,
+> Lakeflow pipelines). They were removed for the fresh start (DD-23) and are rebuilt on contract 2.0 with
+> Structured Streaming jobs (DD-24). The planned tables are listed in
+> [Planned: contract 2.0 tables](#planned-contract-20-tables-phase-8).
+
 **Conventions**
 
 - Fully qualified names: `<catalog>.<schema>.<table>`. The catalog is `sports_odds_dev` or `sports_odds_prod`
@@ -344,3 +349,56 @@ replaces its own earlier rows. Implementation: [`../src/dq/dq_checks.sql`](../sr
 | `gold_quality_window_reconciles` | Every `pipeline_quality_metrics` window: input = valid + duplicates + quarantined. |
 | `gold_partition_progress_complete` | `records_ingested = latest_offset + 1` for every partition. |
 | `dq_force_failure` | Only when the Job parameter `dq_force_failure = true`: always fails, to test the alert. |
+
+---
+
+## Planned: contract 2.0 tables (Phase 8)
+
+Contracts: [`livegame-event.v2.schema.json`](livegame-event.v2.schema.json),
+[`liveodds-event.v2.schema.json`](liveodds-event.v2.schema.json), examples in [`examples/v2/`](examples/v2/)
+(DD-21). Grain, key and source are fixed here. Column lists are written into this file in Phase 8c (Silver)
+and 8d (Gold), when the tables are built. Every table is built by a Structured Streaming job (DD-24) and starts
+empty (DD-23). Bronze keeps its columns.
+
+```text
+bronze.sports_events ──┬──► silver.match_events ──┬──► silver.match_state ──┬──► gold.live_fixture_current
+   (2.0 records)       │                         │  (merged, DD-22)       └──► gold.live_fixture_history
+                       │                         └──► silver.match_incidents ──► gold.live_match_incidents
+                       │                            (upsert + soft delete)
+                       ├──► silver.odds_change_outcomes ──┬──► gold.live_odds_current
+                       │                                  ├──► gold.bookmaker_live_metrics
+                       ├──► silver.bet_stops ─────────────┴──► gold.market_availability
+                       ├──► silver.bet_settlement_outcomes ──► gold.settlement_results
+                       └──► silver.sports_events_quarantine
+```
+
+### Silver (Phase 8c)
+
+| Table | Grain | Key | Source and notes |
+|---|---|---|---|
+| `silver.match_events` | One valid live-game message (snapshot or change) | `event_id` | Live-game topic, 2.0. Dedup as DD-06. Change values kept per field group. |
+| `silver.match_state` | Complete match state after one accepted message | `(fixture_id, producer_sequence)` | Merge of `match_events` (DD-22). Every field group plus the sequence it came from, and `scout_connected`. |
+| `silver.match_incidents` | One incident | `incident_id` | Merge of `match_events` (DD-22): inserted by a counted change, corrected by `incident_update` (player), soft-deleted by `incident_deleted` or by a newer snapshot that no longer lists it (`is_deleted`, `deleted_at`). Keeps `match_clock`, `recorded_at` and the arrival time, so late entries are visible. |
+| `silver.odds_change_outcomes` | One outcome of one market of one `odds_change` | `(event_id, outcome_id)` | Odds topic, 2.0. Market status, `total` line as a decimal, price. |
+| `silver.bet_stops` | One `bet_stop` | `event_id` | Odds topic, 2.0. Reason. |
+| `silver.bet_settlement_outcomes` | One outcome of one settled market | `(event_id, outcome_id)` | Odds topic, 2.0. Result, settlement scope. |
+| `silver.sports_events_quarantine` | One rejected record | — | As today, with new reason codes for 2.0 (unknown message type, change value, stage, market or outcome rules), defined in DD-05 in Phase 8c. |
+
+### Gold, wave 1 (Phase 8d)
+
+| Table | Grain | Key | For |
+|---|---|---|---|
+| `gold.live_fixture_current` | Fixture | `fixture_id` | Live board: stage, minute, score, half-time score, cards, corners (SCD 1). |
+| `gold.live_fixture_history` | Version of a fixture's state | `(fixture_id, __START_AT)` | Match timeline (SCD 2). A new version when stage, score, cards or corners change. |
+| `gold.live_match_incidents` | One incident | `incident_id` | Goals, cards, corners and penalties with match clock, team and player, from `silver.match_incidents`; deleted ones (VAR, mistakes) flagged, not counted. |
+| `gold.live_odds_current` | Outcome of a market | `(fixture_id, market_id, outcome_id)` | Current price board with market status (SCD 1). |
+| `gold.market_availability` | Market and suspension interval | `(fixture_id, market_id, suspended_from)` | Time suspended vs open, reason, time to reopen after a goal. |
+| `gold.settlement_results` | Settled outcome | `(fixture_id, market_id, outcome_id)` | Won / lost / void, delay from the end of the period to settlement, void rate. |
+| `gold.bookmaker_live_metrics` | 5-minute window, sport, competition, market type | window + dimensions | Activity and margin per market type. |
+| `gold.pipeline_quality_metrics`, `gold.kafka_partition_progress` | As today | As today | Feed health, now also per message type. |
+
+### Gold, wave 2 (later phase)
+
+`gold.odds_movement` (opening, closing, minimum and maximum price per outcome), `gold.settlement_reconciliation`
+(provider result vs the result from the final score), `gold.daily_match_kpis` (matches, goals, void rate,
+suspension share).

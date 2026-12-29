@@ -11,6 +11,8 @@ Faults are applied in this order:
 Every faulted record lists its faults in ``record.faults``. The publisher sends
 them as the Kafka header ``synthetic-fault``, so tests can compare what was
 injected with what the pipeline detected. The payload itself is never marked.
+The simulator's scenarios (goal_cancelled, recovery_snapshot, abandoned) use the
+same list, but those records are valid.
 """
 
 from __future__ import annotations
@@ -21,9 +23,12 @@ from random import Random
 
 from producer.records import OutgoingRecord
 
+# Invalid faults per message type: the common ones fit every message, the others only their own type.
 COMMON_INVALID_FAULTS = ("missing_fixture_id", "wrong_schema_version", "invalid_json")
-LIVEGAME_INVALID_FAULTS = ("negative_clock", "unknown_status")
-LIVEODDS_INVALID_FAULTS = ("non_positive_price",)
+LIVEGAME_INVALID_FAULTS = ("negative_clock", "unknown_stage")
+ODDS_CHANGE_INVALID_FAULTS = ("non_positive_price",)
+BET_STOP_INVALID_FAULTS = ("unknown_bet_stop_reason",)
+BET_SETTLEMENT_INVALID_FAULTS = ("unknown_settlement_result",)
 
 REORDER_DISTANCE = 4  # a reordered record swaps with one up to 4 positions away
 
@@ -68,32 +73,60 @@ def apply_faults(
     return records, summary
 
 
+def invalid_faults_for(payload: dict) -> list[str]:
+    """The invalid faults that fit a message."""
+    possible_faults = list(COMMON_INVALID_FAULTS)
+    message_type = payload["message_type"]
+
+    if payload["event_type"] == "livegame":
+        possible_faults.extend(LIVEGAME_INVALID_FAULTS)
+    elif message_type == "odds_change":
+        possible_faults.extend(ODDS_CHANGE_INVALID_FAULTS)
+    elif message_type == "bet_stop":
+        possible_faults.extend(BET_STOP_INVALID_FAULTS)
+    else:
+        possible_faults.extend(BET_SETTLEMENT_INVALID_FAULTS)
+
+    # Example: for a bet_stop: ["missing_fixture_id", "wrong_schema_version", "invalid_json", "unknown_bet_stop_reason"]
+    return possible_faults
+
+
 def make_invalid(record: OutgoingRecord, rng: Random) -> str:
     """Break one record in a random way that the pipeline must detect. Returns the fault name."""
-    possible_faults = list(COMMON_INVALID_FAULTS)
-    if record.payload["event_type"] == "livegame":
-        possible_faults.extend(LIVEGAME_INVALID_FAULTS)
-    else:
-        possible_faults.extend(LIVEODDS_INVALID_FAULTS)
-
-    fault_name = rng.choice(possible_faults)
+    payload = record.payload
+    fault_name = rng.choice(invalid_faults_for(payload))
+    is_snapshot = payload["message_type"] == "match_snapshot"
 
     if fault_name == "missing_fixture_id":
-        del record.payload["fixture_id"]
+        del payload["fixture_id"]
     elif fault_name == "wrong_schema_version":
-        record.payload["schema_version"] = "0.9"
+        payload["schema_version"] = "0.9"
     elif fault_name == "invalid_json":
         # Cut the JSON text in half so it can no longer be parsed.
         full_text = record.value_text()
         record.raw_text = full_text[: len(full_text) // 2]
     elif fault_name == "negative_clock":
-        record.payload["clock_seconds"] = -60
-    elif fault_name == "unknown_status":
-        record.payload["status"] = "unknown"
+        if is_snapshot:
+            payload["match_minute"] = -1
+        else:
+            payload["change_type"] = "match_clock"
+            payload["value"] = {"match_minute": -1, "stoppage_minute": 0}
+    elif fault_name == "unknown_stage":
+        if is_snapshot:
+            payload["stage"] = "unknown"
+        else:
+            payload["change_type"] = "stage"
+            payload["value"] = {"stage": "unknown"}
     elif fault_name == "non_positive_price":
-        record.payload["decimal_price"] = 0.0
+        payload["markets"][0]["outcomes"][0]["price"] = 0.0
+    elif fault_name == "unknown_bet_stop_reason":
+        payload["reason"] = "unknown"
+    elif fault_name == "unknown_settlement_result":
+        payload["markets"][0]["outcomes"][0]["result"] = "unknown"
 
     record.faults.append(fault_name)
+
+    # Example: "unknown_stage"
     return fault_name
 
 
@@ -124,9 +157,8 @@ def delay_late_records(
 ) -> list[OutgoingRecord]:
     """Hold some records back and send them ``late_shift`` positions later.
 
-    Because event time moves 5 minutes per simulation step, holding a record back
-    by several steps makes its event time more than 10 minutes older than the
-    fixture's latest event time when it arrives.
+    The CLI picks late_shift as the number of records in 15 minutes of event time, so a
+    late record arrives more than 10 minutes behind the fixture's latest event time.
     """
     result = []
     held_back = []  # list of [release_position, record]

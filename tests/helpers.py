@@ -10,7 +10,13 @@ from random import Random
 from jsonschema import Draft202012Validator
 
 from producer.records import OutgoingRecord
-from producer.simulator import simulate_matches
+from producer.simulator import (
+    SimulationContext,
+    SimulationSettings,
+    create_fixtures,
+    simulate_fixture,
+    simulate_matches,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_DIR = PROJECT_ROOT / "schemas"
@@ -20,17 +26,55 @@ LIVEGAME_TOPIC = "sports.livegame.v1"
 LIVEODDS_TOPIC = "sports.liveodds.v1"
 
 
-def make_records(fixture_count: int = 4, steps: int = 21, seed: int = 42) -> list[OutgoingRecord]:
+def make_records(
+    fixture_count: int = 4, seed: int = 42, settings: SimulationSettings | None = None
+) -> list[OutgoingRecord]:
     """Simulate matches with a fixed seed and start time, so every test gets the same data."""
     rng = Random(seed)
     return simulate_matches(
         fixture_count=fixture_count,
-        steps=steps,
         start_time=START_TIME,
         rng=rng,
         livegame_topic=LIVEGAME_TOPIC,
         liveodds_topic=LIVEODDS_TOPIC,
+        settings=settings,
     )
+
+
+def play_one_match(
+    settings: SimulationSettings,
+    seed: int = 42,
+    home_goal_rate: float | None = None,
+    away_goal_rate: float | None = None,
+) -> list[OutgoingRecord]:
+    """Simulate one match. Goal rates can be forced, e.g. 0 and 0 for a 0-0 that goes to penalties."""
+    rng = Random(seed)
+    context = SimulationContext(
+        rng=rng, settings=settings, livegame_topic=LIVEGAME_TOPIC, liveodds_topic=LIVEODDS_TOPIC
+    )
+    fixture = create_fixtures(1, START_TIME, rng, settings)[0]
+
+    if home_goal_rate is not None:
+        fixture.home_goal_rate = home_goal_rate
+    if away_goal_rate is not None:
+        fixture.away_goal_rate = away_goal_rate
+
+    return simulate_fixture(context, fixture)
+
+
+def payloads_of(records: list[OutgoingRecord]) -> list[dict]:
+    payloads = []
+    for record in records:
+        payloads.append(record.payload)
+    return payloads
+
+
+def payloads_of_type(records: list[OutgoingRecord], message_type: str) -> list[dict]:
+    payloads = []
+    for record in records:
+        if record.payload["message_type"] == message_type:
+            payloads.append(record.payload)
+    return payloads
 
 
 def load_validator(file_name: str) -> Draft202012Validator:
@@ -42,10 +86,10 @@ def load_validator(file_name: str) -> Draft202012Validator:
 
 
 def load_validators() -> dict[str, Draft202012Validator]:
-    """Return a validator per event type."""
+    """Return a contract 2.0 validator per event type."""
     validators = {}
-    validators["livegame"] = load_validator("livegame-event.schema.json")
-    validators["liveodds"] = load_validator("liveodds-event.schema.json")
+    validators["livegame"] = load_validator("livegame-event.v2.schema.json")
+    validators["liveodds"] = load_validator("liveodds-event.v2.schema.json")
     return validators
 
 

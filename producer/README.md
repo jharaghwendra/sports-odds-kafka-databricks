@@ -1,7 +1,10 @@
 # Producer: command-line reference
 
-Simulates football matches and produces **live-game** and **live-odds** events that follow the contracts in
-[`../schemas/`](../schemas/). The producer can print them, send them to the cloud Kafka cluster (Aiven), or send them to a local Kafka broker.
+Simulates football matches second by second and produces **live-game** and **live-odds** messages that follow
+contract 2.0 ([`../schemas/livegame-event.v2.schema.json`](../schemas/livegame-event.v2.schema.json),
+[`../schemas/liveodds-event.v2.schema.json`](../schemas/liveodds-event.v2.schema.json); see DD-21 and DD-25 in
+[`../docs/design-decisions.md`](../docs/design-decisions.md)). The producer can print them, send them to the cloud
+Kafka cluster (Aiven), or send them to a local Kafka broker, all at once or paced like a live feed.
 
 ```powershell
 python -m producer [options]
@@ -15,32 +18,66 @@ Prerequisites: virtual environment active, project installed with `python -m pip
 
 | Mode | Command | Needs |
 |---|---|---|
-| Dry run: print events, send nothing | `python -m producer --dry-run` | Nothing |
+| Dry run: print messages, send nothing | `python -m producer --dry-run` | Nothing |
 | Cloud cluster, Aiven (default) | `python -m producer` | `.env` with bootstrap, username, password and CA file path |
 | Local Kafka | `python -m producer --local` | `docker compose -f infra/docker-compose.kafka.yml up -d` |
+| Live feed (any of the above, paced) | `python -m producer --speed 10` | as above |
+
+## A match, as the producer sends it
+
+| When | Live-game topic | Live-odds topic |
+|---|---|---|
+| Kick-off − 10 min | `match_snapshot` (`pre_match`) | `odds_change` every 2 minutes |
+| Kick-off | `match_snapshot` (`first_half`) | |
+| Every minute | `match_change` `match_clock` (45+2 = minute 45, stoppage 2) | |
+| Every 5–15 s | | `odds_change`: all markets, Poisson prices, 5% margin |
+| Dangerous attack (~4 a match) | | `bet_stop` (`possible_goal`); markets reopen 20–40 s later, no goal |
+| Goal | `match_change` `score` + the goal **incident**, 3 s after the bet stop | `bet_stop` (`goal`); markets reopen 60 s later |
+| 30–90 s after a goal or card | `match_change` `incident_update`: the same incident with its player | |
+| VAR (sometimes) | goal deleted: `incident_deleted` with the corrected score | `bet_stop` (`var_review`) |
+| Red card | `match_change` `red_cards` + incident | `bet_stop` (`red_card`); markets reopen 45 s later |
+| Yellow card, corner | `match_change` `yellow_cards` / `corners` + incident | |
+| 45 + stoppage | `match_snapshot` (`half_time`) | `odds_change` (half-time markets closed), `bet_settlement` (`half_time`) |
+| 46th minute | `match_snapshot` (`second_half`) | |
+| 90 + stoppage | `match_snapshot` (`ended`) | `odds_change` (all closed), `bet_settlement` (`full_time`) |
+
+**Knockout matches** (`knockout: true`, competition "Synthetic Cup") that are level after 90 minutes settle the
+90-minute markets as a draw, then play 2 × 15 minutes of extra time in which only `to_qualify` is offered. If
+still level: `bet_stop` (`penalty_shootout`), a shootout with a `penalty_score` change per goal (5 kicks each,
+then sudden death), and `bet_settlement` (`after_penalties`). A match decided in extra time settles
+`after_extra_time`.
+
+Every **incident** (goal, card, corner, scored penalty) has a stable `incident_id`, the match clock it happened at
+(`54:12`) and the time it was entered (`recorded_at`). Every **snapshot** lists all incidents so far that were not
+deleted, so a consumer can always repair its state from the latest snapshot.
+
+Typical volume: 700–900 messages per match, so the default 4 matches give about **3,000 messages** (≈7 MB).
 
 ## Options at a glance
 
 | Option | Type | Default | Purpose |
 |---|---|---|---|
-| `--fixtures` | integer ≥ 1 | `4` | Number of matches simulated in parallel |
-| `--steps` | integer ≥ 1 | `21` | Simulation steps of 5 match-minutes; 21 = one full match |
-| `--seed` | integer | random | Makes goals, prices, event IDs and faults repeatable |
-| `--start-time` | ISO-8601 UTC | matches end "now" | Event time of the first step |
+| `--fixtures` | integer ≥ 1 | `4` | Number of matches, all kicking off together |
+| `--speed` | number ≥ 0 | `0` | Pacing: `0` all at once, `1` real time, `10` ten times faster |
+| `--seed` | integer | random | Makes the matches, prices, event IDs and faults repeatable |
+| `--start-time` | ISO-8601 UTC | see below | Event time of the first message (the pre-match snapshot) |
 | `--fixture-prefix` | text | `fx-<start time>` | Start of every fixture ID; unique per run by default (DD-18) |
+| `--knockout-rate` | rate 0–1 | `0.5` | Share of cup matches (extra time and penalties possible) |
+| `--goal-cancel-rate` | rate 0–1 | `0.05` | Share of goals deleted by VAR |
+| `--card-delete-rate` | rate 0–1 | `0.03` | Share of yellow cards entered by mistake and deleted |
+| `--recovery-rate` | rate 0–1 | `0` | Share of matches that get a recovery snapshot |
+| `--feed-health-rate` | rate 0–1 | `0` | Share of matches with a feed-health bet stop |
+| `--scout-disconnect-rate` | rate 0–1 | `0` | Share of matches whose scout goes offline for 2–5 minutes |
+| `--abandon-rate` | rate 0–1 | `0` | Share of matches abandoned in the second half |
 | `--duplicates` | rate 0–1 | `0` | Share of records sent twice |
 | `--out-of-order` | rate 0–1 | `0` | Share of records swapped with a nearby record |
 | `--invalid-rate` | rate 0–1 | `0` | Share of records broken so they fail the contract |
 | `--late-rate` | rate 0–1 | `0` | Share of records held back and sent late |
-| `--interval-ms` | integer ≥ 0 | `0` | Pause between messages, to mimic a live feed |
-| `--livegame-topic` | text | `sports.livegame.v1` | Topic for live-game events |
-| `--liveodds-topic` | text | `sports.liveodds.v1` | Topic for live-odds events |
+| `--livegame-topic` | text | `sports.livegame.v1` | Topic for live-game messages |
+| `--liveodds-topic` | text | `sports.liveodds.v1` | Topic for live-odds messages |
 | `--local` | flag | off | Use local Kafka (`localhost:9092`, no credentials) |
-| `--dry-run` | flag | off | Print events as JSON lines instead of sending them |
+| `--dry-run` | flag | off | Print messages as JSON lines instead of sending them |
 | `--timeout` | seconds | `30` | How long to wait for Kafka metadata and delivery |
-
-**Records per run** = `fixtures × steps × 4` (1 live-game + 3 live-odds per fixture per step), plus any duplicates.
-For example, the default 4 fixtures × 21 steps × 4 = **336 records**.
 
 ---
 
@@ -48,124 +85,115 @@ For example, the default 4 fixtures × 21 steps × 4 = **336 records**.
 
 ### `--fixtures`: how many matches
 
-Each fixture is one match (`fx-20260101T150000-0001`, `fx-20260101T150000-0002`, …) with two synthetic teams.
-All fixtures are simulated step by step at the same time, so their events are interleaved, as in a real live feed.
+Each fixture is one match (`fx-20260101T150000-0001`, `fx-20260101T150000-0002`, …) with two synthetic teams and
+its own team strengths. All matches kick off at the same time, so their messages are interleaved by event time,
+as in a real live feed.
 
 ```powershell
-python -m producer --dry-run --seed 42 --fixtures 2       # 2 matches -> 168 records
-python -m producer --dry-run --seed 42 --fixtures 10      # 10 matches -> 840 records
+python -m producer --dry-run --seed 42 --fixtures 1      # one match, about 700-900 messages
+python -m producer --dry-run --seed 42 --fixtures 10     # ten matches
 ```
 
-### `--steps`: how much of each match
+### `--speed`: live-feed pacing
 
-One step = 5 minutes of match time. The match moves through these steps:
+`provider_event_time` is always the match time. `--speed` only decides **when** each message is sent: a message
+is due (its event time − the first event time) ÷ speed seconds after the run starts.
 
-| Step | Status | Period | Clock |
-|---|---|---|---|
-| 0 | `scheduled` | `pre_match` | 0 |
-| 1 | `live` | `first_half` (kick-off) | 0 |
-| 2–9 | `live` | `first_half` | 300 … 2400 |
-| 10 | `live` | `half_time` | 2700 |
-| 11 | `live` | `second_half` | 2700 |
-| 12–19 | `live` | `second_half` | 3000 … 5100 |
-| 20 | `finished` | `full_time` | 5400 |
+| `--speed` | A 2-hour match takes | Use for |
+|---|---|---|
+| `0` (default) | a few seconds | tests, backfills, a quick load |
+| `1` | about 2 hours | a real-time demo |
+| `10` | about 12 minutes | watching the dashboard update |
+| `60` | about 2 minutes | a quick look at the pacing |
 
 ```powershell
-python -m producer --dry-run --seed 42 --fixtures 1 --steps 5    # first 20 minutes only -> 20 records
-python -m producer --dry-run --seed 42 --steps 21                # full matches (default)
+python -m producer --speed 10                          # paced publish to the cloud cluster
+python -m producer --dry-run --speed 60 --fixtures 1   # watch messages scroll by, no Kafka needed
 ```
 
-Fewer than 21 steps leaves matches unfinished, which is useful for testing "live" current state. Once a match
-reaches full-time, extra steps produce nothing more for it.
+Late and reordered records are sent as soon as their turn comes. Ctrl+C stops a paced publish; the records
+already sent still get their delivery receipts. With a speed above 1, event times run ahead of the wall clock;
+the lakehouse measures lateness and latency on Kafka time, so that is fine (DD-12).
 
 ### `--seed`: repeatable runs
 
-Fixes the random generator, so goals, prices, event IDs and injected faults are the same on every run.
+Fixes the random generator, so the matches, prices, event IDs, scenarios and injected faults are the same on
+every run.
 
 ```powershell
 python -m producer --dry-run --seed 42      # same matches every time
-python -m producer --dry-run --seed 7       # different, but also repeatable
 python -m producer --dry-run                # different every run
 ```
 
 ### `--start-time`: fixed timestamps
 
-Sets `provider_event_time` of the first step. Each step adds 5 minutes, and each event within a step adds 1 ms.
-Without it, the start is chosen so the simulated matches end at the current time.
-Use it together with `--seed` for **byte-for-byte identical** output.
+Sets `provider_event_time` of the first message, the pre-match snapshot; kick-off is 10 minutes later. Without
+it, a paced run (`--speed` above 0) starts now, and an instant run starts about 130 minutes ago, so its matches
+end about now. Use it together with `--seed` for **byte-for-byte identical** output.
 
 ```powershell
-python -m producer --dry-run --seed 42 --start-time 2026-01-01T15:00:00Z
-# first event 15:00:00.000Z; full-time event 16:40:00.080Z
+python -m producer --dry-run --seed 42 --start-time 2026-01-01T15:00:00Z   # kick-off 15:10:00Z
 ```
 
 ### `--fixture-prefix`: fixture IDs
 
 Every fixture ID is `<prefix>-0001`, `<prefix>-0002`, … The default prefix is built from the start time,
-`fx-<yyyymmddThhmmss>`, so every run has its own fixtures and Gold never mixes two runs into one current row
-(DD-18). Market and selection IDs start with the fixture ID, so they follow it. The same `--start-time` gives the
-same IDs, so repeatable runs stay repeatable.
+`fx-<yyyymmddThhmmss>`, so every run has its own fixtures (DD-18). Market and outcome IDs start with the fixture
+ID, e.g. `fx-demo-0001-total-2.5-over`.
 
 ```powershell
-python -m producer --dry-run --seed 42 --start-time 2026-01-01T15:00:00Z   # fx-20260101T150000-0001, ...
 python -m producer --dry-run --seed 42 --fixture-prefix fx-demo            # fx-demo-0001, ...
 ```
 
-Gold reads only fixtures whose ID starts with the bundle variable `gold_fixture_prefix` (default `fx-`), so a
-custom prefix must start with `fx-` to appear in Gold.
+### Scenario options
+
+Scenarios are **valid** data that the pipeline must handle correctly. Their records carry the scenario name in
+the `synthetic-fault` header, so a test can check what the pipeline did with them.
+
+| Scenario | Option | What happens | Header value |
+|---|---|---|---|
+| Knockout match | `--knockout-rate` | A level match goes to extra time and penalties; `to_qualify` is offered | (none) |
+| Goal cancelled | `--goal-cancel-rate` | `bet_stop(var_review)`, then `incident_deleted` for the goal, with the corrected score | `goal_cancelled` |
+| Card deleted | `--card-delete-rate` | A yellow card entered by mistake: `incident_deleted` 1–2 minutes later | `card_deleted` |
+| Recovery | `--recovery-rate` | A full `match_snapshot` (`recovery`) is re-sent in the middle of a half | `recovery_snapshot` |
+| Feed health | `--feed-health-rate` | `bet_stop(feed_health)` for 30–60 s (not about the match), then a recovery snapshot and new prices | `feed_health` |
+| Scout offline | `--scout-disconnect-rate` | `scout_connection` false and `bet_stop(feed_health)`; for 2–5 minutes nothing is sent; on reconnect the held changes arrive late (old `recorded_at` and `match_clock`), then a recovery snapshot and new prices | `scout_disconnected`, `sent_after_reconnect` |
+| Abandoned | `--abandon-rate` | `bet_stop(match_interrupted)`, stage `interrupted`, then `abandoned`: every open market is void | `abandoned` |
+
+```powershell
+python -m producer --dry-run --seed 42 --knockout-rate 1 --recovery-rate 0.5 --feed-health-rate 0.5 `
+    --scout-disconnect-rate 0.5 --abandon-rate 0.25
+```
 
 ### `--duplicates`: exact re-sends
 
-Sends some records twice with the **same `event_id`**, straight after the original. The pipeline must deduplicate them.
-
-```powershell
-python -m producer --dry-run --seed 42 --duplicates 0.1     # ~10% of records duplicated
-```
+Sends some records twice with the **same `event_id`**, straight after the original. The pipeline must deduplicate
+them.
 
 ### `--out-of-order`: swapped records
 
-Swaps some records with a record up to 4 positions away. The pipeline must keep current state at the highest
-`producer_sequence` and must not let an older event overwrite a newer one.
-
-```powershell
-python -m producer --dry-run --seed 42 --out-of-order 0.2
-```
+Swaps some records with a record up to 4 positions away. The pipeline must not let an older message overwrite a
+newer one (it orders by `producer_sequence`, DD-15).
 
 ### `--invalid-rate`: contract violations
 
-Breaks some records in one of six ways. The pipeline must quarantine them with a reason:
+Breaks some records so they fail the contract. The pipeline must quarantine them with a reason:
 
 | Fault | Applies to | What is wrong |
 |---|---|---|
-| `missing_fixture_id` | both | Business key removed |
-| `wrong_schema_version` | both | `schema_version` = `0.9` |
-| `invalid_json` | both | Message text cut in half, so it can't be parsed |
-| `negative_clock` | live-game | `clock_seconds` = -60 |
-| `unknown_status` | live-game | `status` = `unknown` |
-| `non_positive_price` | live-odds | `decimal_price` = 0.0 |
-
-```powershell
-python -m producer --dry-run --seed 42 --invalid-rate 0.05
-```
+| `missing_fixture_id` | every message | Business key removed |
+| `wrong_schema_version` | every message | `schema_version` = `0.9` |
+| `invalid_json` | every message | Message text cut in half, so it can't be parsed |
+| `negative_clock` | live-game | `match_minute` = -1 (a change becomes a `match_clock` change) |
+| `unknown_stage` | live-game | `stage` = `unknown` (a change becomes a `stage` change) |
+| `non_positive_price` | `odds_change` | First price = 0.0 |
+| `unknown_bet_stop_reason` | `bet_stop` | `reason` = `unknown` |
+| `unknown_settlement_result` | `bet_settlement` | First `result` = `unknown` |
 
 ### `--late-rate`: late arrivals
 
-Holds some records back and sends them 3 steps later, i.e. 15 minutes of event time, which is beyond the
-pipeline's 10-minute lateness threshold. The pipeline must keep them, count them as late, and never regress
-current state (see DD-06 and DD-12 in [`../docs/design-decisions.md`](../docs/design-decisions.md)).
-
-```powershell
-python -m producer --dry-run --seed 42 --late-rate 0.05
-```
-
-### `--interval-ms`: live-feed pacing
-
-Waits between messages, so events arrive over time instead of all at once. This is useful when watching the
-pipeline or dashboard update.
-
-```powershell
-python -m producer --seed 42 --interval-ms 500       # one message every 0.5 s (336 records ≈ 3 min)
-```
+Holds some records back by about 15 minutes of event time, beyond the pipeline's 10-minute lateness threshold.
+The pipeline must keep them, count them as late, and never let them overwrite a newer state.
 
 ### `--livegame-topic` / `--liveodds-topic`: target topics
 
@@ -174,7 +202,7 @@ then fall back to `sports.livegame.v1` / `sports.liveodds.v1`.
 
 ```powershell
 # Smoke test without touching the real topics
-python -m producer --seed 42 --fixtures 1 --steps 3 --livegame-topic connectivity.test --liveodds-topic connectivity.test
+python -m producer --seed 42 --fixtures 1 --livegame-topic connectivity.test --liveodds-topic connectivity.test
 ```
 
 ### `--local`: local Docker Kafka
@@ -193,17 +221,17 @@ python -m producer --local --seed 42
 Prints one JSON line per record to stdout. The run summary goes to stderr, so stdout stays clean JSON lines.
 
 ```powershell
-python -m producer --dry-run --seed 42 --fixtures 1 --steps 2
+python -m producer --dry-run --seed 42 --fixtures 1
 python -m producer --dry-run --seed 42 | Out-File -Encoding utf8 events.jsonl     # save to a file
 ```
 
 Output line format:
 
 ```json
-{"topic":"sports.livegame.v1","key":"fx-20261226T143000-0001","value":{ "...event payload..." },"faults":[]}
+{"topic":"sports.livegame.v1","key":"fx-20261226T143000-0001","value":{ "...message payload..." },"faults":[]}
 ```
 
-`value` is plain text for `invalid_json` records. `faults` lists any injected faults.
+`value` is plain text for `invalid_json` records. `faults` lists any injected faults and scenarios.
 
 > In Windows PowerShell 5.1, use `Out-File -Encoding utf8` rather than `>`. Plain `>` writes UTF-16, which
 > most JSON tools can't read. PowerShell 5.1 also shows the stderr summary in red; that isn't an error.
@@ -211,10 +239,6 @@ Output line format:
 ### `--timeout`: waiting for Kafka
 
 The number of seconds to wait for cluster metadata (the login check) and for every delivery receipt at the end.
-
-```powershell
-python -m producer --seed 42 --timeout 60
-```
 
 ---
 
@@ -237,19 +261,33 @@ Read from `.env` (git-ignored). Command-line options take precedence.
 
 | Part | Content |
 |---|---|
-| Key | `fixture_id`, so all events of a match go to the same partition, in order |
-| Value | JSON payload per [`livegame-event.schema.json`](../schemas/livegame-event.schema.json) / [`liveodds-event.schema.json`](../schemas/liveodds-event.schema.json) |
-| Header `synthetic-fault` | Comma-separated injected faults, e.g. `invalid_json,duplicate`. Only present on faulted records. |
+| Key | `fixture_id`, so all messages of a match go to the same partition, in order |
+| Value | JSON payload per the contract 2.0 schemas; `message_type` names the message within the topic |
+| Header `synthetic-fault` | Comma-separated injected faults and scenarios, e.g. `invalid_json,duplicate`. Only on such records. |
+
+## Code layout
+
+| File | Purpose |
+|---|---|
+| [`simulator.py`](simulator.py) | The match timeline, second by second, and the message envelope |
+| [`fixture.py`](fixture.py) | The state of one match, and helpers such as the score per period and the minutes left |
+| [`messages.py`](messages.py) | Builds the body of each message type from the match state |
+| [`markets.py`](markets.py) | The markets, the Poisson pricing and the settlement rules |
+| [`faults.py`](faults.py) | Invalid records, duplicates, late and reordered records |
+| [`cli.py`](cli.py) | Options, pacing, dry-run printing and publishing |
+| [`kafka_publisher.py`](kafka_publisher.py) | The Kafka connection and delivery receipts |
 
 ## Run summary and exit codes
 
 Every run prints a summary to stderr:
 
 ```text
-Records: 350 (livegame: 87 -> sports.livegame.v1, liveodds: 263 -> sports.liveodds.v1)
-Faults:  invalid=9 {'invalid_json': 5, 'wrong_schema_version': 3, 'missing_fixture_id': 1}, duplicates=14, late=6, reordered=35
-[OK] Connected to the Kafka cluster; topics found. Publishing 350 records...
-[OK] Delivered 350 of 350 records.
+Records: 2808 (livegame: 466 -> sports.livegame.v1, liveodds: 2342 -> sports.liveodds.v1)
+Scenarios: {'goal_cancelled': 0, 'recovery_snapshot': 0, 'abandoned': 1}
+Faults:  invalid=24 {'wrong_schema_version': 3, 'negative_clock': 1, ...}, duplicates=51, late=32, reordered=0
+Pacing:  --speed 10, about 13 minutes
+[OK] Connected to the Kafka cluster; topics found. Publishing 2808 records...
+[OK] Delivered 2808 of 2808 records.
 ```
 
 | Exit code | Meaning |
@@ -267,15 +305,14 @@ python -m producer --dry-run --seed 42 --fixtures 1
 # Fully reproducible test data set
 python -m producer --dry-run --seed 42 --start-time 2026-01-01T15:00:00Z | Out-File -Encoding utf8 events.jsonl
 
-# Clean load of four full matches into the cloud cluster
+# Clean load of four full matches into the cloud cluster, at once
 python -m producer --seed 42
 
-# Pipeline stress test: every fault type at once
-python -m producer --seed 42 --fixtures 8 --duplicates 0.05 --out-of-order 0.1 --invalid-rate 0.03 --late-rate 0.02
+# Live feed for a dashboard demo, ten times faster than real time
+python -m producer --speed 10
 
-# Slow live feed for a dashboard demo (no seed = fresh matches)
-python -m producer --fixtures 4 --interval-ms 300
-
-# Smoke test against the connectivity topic
-python -m producer --seed 42 --fixtures 1 --steps 3 --livegame-topic connectivity.test --liveodds-topic connectivity.test
+# Pipeline stress test: every scenario and fault at once
+python -m producer --seed 42 --fixtures 8 --recovery-rate 0.5 --abandon-rate 0.2 --goal-cancel-rate 0.2 `
+    --card-delete-rate 0.2 --feed-health-rate 0.5 --scout-disconnect-rate 0.5 `
+    --duplicates 0.05 --out-of-order 0.1 --invalid-rate 0.03 --late-rate 0.02
 ```

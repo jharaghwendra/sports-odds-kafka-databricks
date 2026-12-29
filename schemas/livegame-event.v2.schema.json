@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Synthetic live-game message, schema version 2.0",
+  "description": "Topic sports.livegame.v1. Two message types: match_snapshot carries the full match state; match_change carries one changed field group. See docs/design-decisions.md DD-21.",
+  "type": "object",
+  "allOf": [{"$ref": "#/$defs/envelope"}],
+  "oneOf": [
+    {"$ref": "#/$defs/match_snapshot"},
+    {"$ref": "#/$defs/match_change"}
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "envelope": {
+      "type": "object",
+      "required": ["event_id", "event_type", "message_type", "schema_version", "fixture_id", "provider_event_time", "producer_sequence"],
+      "properties": {
+        "event_id": {"type": "string", "minLength": 1},
+        "event_type": {"const": "livegame"},
+        "message_type": {"enum": ["match_snapshot", "match_change"]},
+        "schema_version": {"const": "2.0"},
+        "fixture_id": {"type": "string", "minLength": 1},
+        "provider_event_time": {"type": "string", "format": "date-time"},
+        "producer_sequence": {"type": "integer", "minimum": 1}
+      }
+    },
+    "count": {"type": "integer", "minimum": 0},
+    "home_away": {
+      "type": "object",
+      "required": ["home", "away"],
+      "properties": {
+        "home": {"$ref": "#/$defs/count"},
+        "away": {"$ref": "#/$defs/count"}
+      },
+      "additionalProperties": false
+    },
+    "stage": {
+      "enum": [
+        "not_started", "first_half", "half_time", "second_half",
+        "awaiting_extra_time", "extra_time_first_half", "extra_time_half_time", "extra_time_second_half",
+        "awaiting_penalties", "penalties",
+        "ended", "ended_after_extra_time", "ended_after_penalties",
+        "interrupted", "abandoned"
+      ]
+    },
+    "period_scores": {
+      "description": "Goals per period: 1 and 2 are the halves, 3 and 4 the halves of extra time. Penalties are not a period; see penalty_score.",
+      "type": "array",
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "required": ["period", "home", "away"],
+        "properties": {
+          "period": {"enum": [1, 2, 3, 4]},
+          "home": {"$ref": "#/$defs/count"},
+          "away": {"$ref": "#/$defs/count"}
+        },
+        "additionalProperties": false
+      }
+    },
+    "incident": {
+      "description": "One thing that happened in the match. incident_id stays the same when the incident is re-sent, corrected or deleted. match_clock is the match time it happened (minutes:seconds, running on through stoppage time); recorded_at is when it was entered at the source, which can be well before the message was sent (scout offline).",
+      "type": "object",
+      "required": ["incident_id", "incident_type", "side", "match_clock", "recorded_at"],
+      "properties": {
+        "incident_id": {"type": "string", "minLength": 1},
+        "incident_type": {"enum": ["goal", "yellow_card", "red_card", "corner", "penalty_scored"]},
+        "side": {"enum": ["home", "away"]},
+        "match_clock": {"type": "string", "pattern": "^[0-9]{1,3}:[0-5][0-9]$"},
+        "recorded_at": {"type": "string", "format": "date-time"},
+        "player": {
+          "type": "object",
+          "required": ["name", "shirt_number"],
+          "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "shirt_number": {"type": "integer", "minimum": 1, "maximum": 99}
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "no_incident": {"not": {"anyOf": [{"required": ["incident"]}, {"required": ["deleted_incident"]}]}},
+    "match_snapshot": {
+      "type": "object",
+      "required": ["snapshot_reason", "sport", "competition", "knockout", "home_team", "away_team", "scheduled_start", "stage", "match_minute", "stoppage_minute", "score", "period_scores", "stats", "scout_connected", "incidents"],
+      "properties": {
+        "message_type": {"const": "match_snapshot"},
+        "snapshot_reason": {"enum": ["pre_match", "stage_change", "recovery"]},
+        "sport": {"type": "string", "minLength": 1},
+        "competition": {"type": "string", "minLength": 1},
+        "knockout": {"type": "boolean", "description": "True for a cup match that needs a winner: a draw after 90 minutes goes to extra time, then penalties."},
+        "home_team": {"type": "string", "minLength": 1},
+        "away_team": {"type": "string", "minLength": 1},
+        "scheduled_start": {"type": "string", "format": "date-time"},
+        "stage": {"$ref": "#/$defs/stage"},
+        "match_minute": {"$ref": "#/$defs/count"},
+        "stoppage_minute": {"$ref": "#/$defs/count"},
+        "score": {"$ref": "#/$defs/home_away"},
+        "period_scores": {"$ref": "#/$defs/period_scores"},
+        "penalty_score": {"$ref": "#/$defs/home_away", "description": "Only present once a penalty shootout has started."},
+        "stats": {
+          "type": "object",
+          "required": ["yellow_cards", "red_cards", "corners"],
+          "properties": {
+            "yellow_cards": {"$ref": "#/$defs/home_away"},
+            "red_cards": {"$ref": "#/$defs/home_away"},
+            "corners": {"$ref": "#/$defs/home_away"}
+          },
+          "additionalProperties": false
+        },
+        "scout_connected": {"type": "boolean", "description": "False while the source (the scout at the venue) has lost its connection."},
+        "incidents": {"type": "array", "description": "Every incident so far that has not been deleted, with corrections applied.", "items": {"$ref": "#/$defs/incident"}}
+      }
+    },
+    "match_change": {
+      "type": "object",
+      "required": ["change_type"],
+      "properties": {
+        "message_type": {"const": "match_change"},
+        "change_type": {"enum": ["match_clock", "score", "yellow_cards", "red_cards", "corners", "penalty_score", "stage", "scout_connection", "incident_update", "incident_deleted"]},
+        "value": {
+          "type": "object",
+          "minProperties": 1,
+          "properties": {
+            "match_minute": {"$ref": "#/$defs/count"},
+            "stoppage_minute": {"$ref": "#/$defs/count"},
+            "home": {"$ref": "#/$defs/count"},
+            "away": {"$ref": "#/$defs/count"},
+            "period_scores": {"$ref": "#/$defs/period_scores"},
+            "stage": {"$ref": "#/$defs/stage"},
+            "scout_connected": {"type": "boolean"}
+          },
+          "additionalProperties": false
+        },
+        "incident": {"$ref": "#/$defs/incident"},
+        "deleted_incident": {"$ref": "#/$defs/incident"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"change_type": {"const": "match_clock"}}},
+          "then": {"required": ["value"], "properties": {"value": {"required": ["match_minute", "stoppage_minute"], "maxProperties": 2}}, "allOf": [{"$ref": "#/$defs/no_incident"}]}
+        },
+        {
+          "if": {"properties": {"change_type": {"const": "score"}}},
+          "then": {"required": ["value", "incident"], "properties": {"value": {"required": ["home", "away", "period_scores"], "maxProperties": 3}, "incident": {"properties": {"incident_type": {"const": "goal"}}}}, "not": {"required": ["deleted_incident"]}}
+        },
+        {
+          "if": {"properties": {"change_type": {"const": "yellow_cards"}}},
+          "then": {"properties": {"incident": {"properties": {"incident_type": {"const": "yellow_card"}}}}}
+        },
+        {
+          "if": {"properties": {"change_type": {"const": "red_cards"}}},
+          "then": {"properties": {"incident": {"properties": {"incident_type": {"const": "red_card"}}}}}
+        },
+        {
+          "if": {"properties": {"change_type": {"const": "corners"}}},
+          "then": {"properties": {"incident": {"properties": {"incident_type": {"const": "corner"}}}}}
+        },
+        {
+          "if": {"properties": {"change_type": {"const": "penalty_score"}}},
+          "then": {"properties": {"incident": {"properties": {"incident_type": {"const": "penalty_scored"}}}}}
+        },
+        {
+          "if": {"properties": {"change_type": {"enum": ["yellow_cards", "red_cards", "corners", "penalty_score"]}}},
+          "then": {"required": ["value", "incident"], "properties": {"value": {"required": ["home", "away"], "maxProperties": 2}}, "not": {"required": ["deleted_incident"]}}
+        },
+        {
+          "if": {"properties": {"change_type": {"const": "stage"}}},
+          "then": {"required": ["value"], "properties": {"value": {"required": ["stage"], "maxProperties": 1}}, "allOf": [{"$ref": "#/$defs/no_incident"}]}
+        },
+        {
+          "if": {"properties": {"change_type": {"const": "scout_connection"}}},
+          "then": {"required": ["value"], "properties": {"value": {"required": ["scout_connected"], "maxProperties": 1}}, "allOf": [{"$ref": "#/$defs/no_incident"}]}
+        },
+        {
+          "if": {"properties": {"change_type": {"const": "incident_update"}}},
+          "then": {"description": "A correction: the same incident re-sent with details added later, e.g. the player.", "required": ["incident"], "properties": {"incident": {"required": ["player"]}}, "not": {"anyOf": [{"required": ["value"]}, {"required": ["deleted_incident"]}]}}
+        },
+        {
+          "if": {"properties": {"change_type": {"const": "incident_deleted"}}},
+          "then": {
+            "description": "An incident taken back (entered by mistake, or a goal cancelled by VAR): the deleted incident as it was, plus the corrected totals of its field group.",
+            "required": ["deleted_incident", "value"],
+            "properties": {"value": {"required": ["home", "away"], "maxProperties": 3}},
+            "not": {"required": ["incident"]},
+            "if": {"properties": {"deleted_incident": {"properties": {"incident_type": {"const": "goal"}}}}},
+            "then": {"properties": {"value": {"required": ["period_scores"]}}},
+            "else": {"properties": {"value": {"maxProperties": 2}}}
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,4 +1,4 @@
-"""Unit tests for producer/cli.py: option checks, dry-run output and exit codes, using a fake Kafka publisher."""
+"""Unit tests for producer/cli.py: option checks, pacing, dry-run output and exit codes, with a fake Kafka publisher."""
 
 from __future__ import annotations
 
@@ -9,8 +9,9 @@ import pytest
 
 from producer import cli
 from producer.kafka_publisher import PublishError
+from tests.helpers import make_records
 
-DRY_RUN_ARGS = ["--dry-run", "--seed", "42", "--fixtures", "1", "--steps", "2", "--start-time", "2026-01-01T15:00:00Z"]
+DRY_RUN_ARGS = ["--dry-run", "--seed", "42", "--fixtures", "1", "--start-time", "2026-01-01T15:00:00Z"]
 
 
 def skip_dotenv(*args, **kwargs):
@@ -73,6 +74,36 @@ def use_fake_kafka(monkeypatch, publisher_class):
     monkeypatch.setattr(cli, "KafkaPublisher", publisher_class)
 
 
+class FakeClock:
+    """Stands in for time.monotonic() and time.sleep(): sleeping moves the fake clock forward at once."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.total_slept = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now = self.now + seconds
+        self.total_slept = self.total_slept + seconds
+
+
+def use_fake_clock(monkeypatch) -> FakeClock:
+    clock = FakeClock()
+    monkeypatch.setattr(cli.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(cli.time, "sleep", clock.sleep)
+    return clock
+
+
+def records_line(error_text: str) -> int:
+    """The record count from the 'Records: N (...)' summary line."""
+    for line in error_text.splitlines():
+        if line.startswith("Records: "):
+            return int(line.split()[1])
+    raise AssertionError("no Records line")
+
+
 # ---------- option validation ----------
 
 
@@ -80,8 +111,11 @@ def use_fake_kafka(monkeypatch, publisher_class):
     "bad_args",
     [
         ["--fixtures", "0"],
-        ["--steps", "0"],
-        ["--interval-ms", "-1"],
+        ["--speed", "-1"],
+        ["--knockout-rate", "1.5"],
+        ["--goal-cancel-rate", "-0.1"],
+        ["--recovery-rate", "2"],
+        ["--abandon-rate", "1.01"],
         ["--duplicates", "1.5"],
         ["--out-of-order", "-0.1"],
         ["--invalid-rate", "2"],
@@ -98,7 +132,8 @@ def test_default_options_are_valid():
     args = cli.parse_args([])
     cli.validate_args(args)
     assert args.fixtures == 4
-    assert args.steps == 21
+    assert args.speed == 0.0
+    assert args.knockout_rate == 0.5
     assert args.livegame_topic == "sports.livegame.v1"
     assert args.liveodds_topic == "sports.liveodds.v1"
 
@@ -117,15 +152,58 @@ def test_bad_start_time_returns_exit_code_2():
 
 
 def test_start_time_with_z_suffix_is_utc():
-    start = cli.choose_start_time("2026-01-01T15:00:00Z", steps=21)
+    start = cli.choose_start_time("2026-01-01T15:00:00Z", speed=0)
     assert start == datetime(2026, 1, 1, 15, 0, 0, tzinfo=timezone.utc)
 
 
-def test_default_start_time_makes_matches_end_now():
-    start = cli.choose_start_time(None, steps=21)
-    expected = datetime.now(timezone.utc) - timedelta(seconds=21 * 300)
-    difference = abs((start - expected).total_seconds())
-    assert difference < 5
+def test_instant_run_starts_in_the_past_so_matches_end_about_now():
+    start = cli.choose_start_time(None, speed=0)
+    expected = datetime.now(timezone.utc) - timedelta(minutes=cli.MATCH_MINUTES_ESTIMATE)
+    assert abs((start - expected).total_seconds()) < 5
+
+
+def test_paced_run_starts_now():
+    start = cli.choose_start_time(None, speed=10)
+    assert abs((start - datetime.now(timezone.utc)).total_seconds()) < 5
+
+
+# ---------- pacing ----------
+
+
+def test_seconds_to_wait():
+    first = datetime(2026, 1, 1, 15, 0, 0, tzinfo=timezone.utc)
+    one_minute_later = first + timedelta(minutes=1)
+
+    assert cli.seconds_to_wait(first, one_minute_later, speed=10, seconds_elapsed=2) == 4.0
+    assert cli.seconds_to_wait(first, one_minute_later, speed=1, seconds_elapsed=0) == 60.0
+    assert cli.seconds_to_wait(first, one_minute_later, speed=0, seconds_elapsed=0) == 0.0
+    assert cli.seconds_to_wait(first, one_minute_later, speed=10, seconds_elapsed=30) == 0.0  # already due
+
+
+def test_speed_zero_never_waits(monkeypatch):
+    clock = use_fake_clock(monkeypatch)
+    sent = []
+    cli.send_paced(make_records(fixture_count=1), 0, sent.append)
+    assert clock.total_slept == 0
+    assert len(sent) > 0
+
+
+def test_paced_run_takes_event_time_divided_by_speed(monkeypatch):
+    clock = use_fake_clock(monkeypatch)
+    records = make_records(fixture_count=1)
+    event_seconds = (cli.parse_event_time(records[-1]) - cli.parse_event_time(records[0])).total_seconds()
+
+    sent_count = cli.send_paced(records, 60, FakePublisher(None).send)
+
+    assert sent_count == len(records)
+    assert clock.total_slept == pytest.approx(event_seconds / 60, abs=0.01)
+
+
+def test_late_shift_covers_the_requested_minutes():
+    records = make_records(fixture_count=1)
+    run_minutes = (cli.parse_event_time(records[-1]) - cli.parse_event_time(records[0])).total_seconds() / 60
+    shift = cli.late_shift_for(records, 15)
+    assert shift == int(len(records) / run_minutes * 15)
 
 
 # ---------- dry run ----------
@@ -137,13 +215,19 @@ def test_dry_run_prints_one_json_line_per_record(capsys):
 
     assert exit_code == 0
     lines = output.out.strip().splitlines()
-    assert len(lines) == 1 * 2 * 4
+    assert len(lines) == records_line(output.err)
 
     for line in lines:
         parsed = json.loads(line)
         assert set(parsed.keys()) == {"topic", "key", "value", "faults"}
         assert parsed["key"] == "fx-20260101T150000-0001"
-    assert "Records: 8" in output.err
+        assert parsed["value"]["schema_version"] == "2.0"
+
+
+def test_summary_reports_scenarios(capsys):
+    cli.main(DRY_RUN_ARGS + ["--recovery-rate", "1"])
+    error_text = capsys.readouterr().err
+    assert "'recovery_snapshot': 1" in error_text
 
 
 # ---------- fixture IDs ----------
@@ -196,25 +280,27 @@ def test_dry_run_never_contacts_kafka(monkeypatch):
 def test_successful_publish_returns_exit_code_0(monkeypatch, capsys):
     use_fake_kafka(monkeypatch, FakePublisher)
 
-    exit_code = cli.main(["--seed", "1", "--fixtures", "2", "--steps", "3"])
+    exit_code = cli.main(["--seed", "1", "--fixtures", "1"])
 
     assert exit_code == 0
     publisher = FakePublisher.last_instance
-    assert len(publisher.sent_records) == 2 * 3 * 4
+    error_text = capsys.readouterr().err
+    record_count = records_line(error_text)
+    assert len(publisher.sent_records) == record_count
     assert publisher.checked_topics == ["sports.livegame.v1", "sports.liveodds.v1"]
-    assert "Delivered 24 of 24" in capsys.readouterr().err
+    assert f"Delivered {record_count} of {record_count}" in error_text
 
 
 def test_local_flag_is_passed_to_the_config(monkeypatch):
     use_fake_kafka(monkeypatch, FakePublisher)
-    cli.main(["--local", "--fixtures", "1", "--steps", "1"])
+    cli.main(["--local", "--fixtures", "1"])
     assert FakePublisher.last_instance.config == {"use_local_kafka": True}
 
 
 def test_undelivered_messages_return_exit_code_1(monkeypatch, capsys):
     use_fake_kafka(monkeypatch, UndeliveredPublisher)
 
-    exit_code = cli.main(["--fixtures", "1", "--steps", "1"])
+    exit_code = cli.main(["--fixtures", "1"])
 
     assert exit_code == 1
     assert "not delivered" in capsys.readouterr().err
@@ -223,7 +309,7 @@ def test_undelivered_messages_return_exit_code_1(monkeypatch, capsys):
 def test_missing_topic_returns_exit_code_2(monkeypatch, capsys):
     use_fake_kafka(monkeypatch, MissingTopicPublisher)
 
-    exit_code = cli.main(["--fixtures", "1", "--steps", "1"])
+    exit_code = cli.main(["--fixtures", "1"])
 
     assert exit_code == 2
     assert "does not exist" in capsys.readouterr().err
@@ -231,7 +317,7 @@ def test_missing_topic_returns_exit_code_2(monkeypatch, capsys):
 
 def test_topic_options_override_defaults(monkeypatch):
     use_fake_kafka(monkeypatch, FakePublisher)
-    cli.main(["--fixtures", "1", "--steps", "1", "--livegame-topic", "test.game", "--liveodds-topic", "test.odds"])
+    cli.main(["--fixtures", "1", "--livegame-topic", "test.game", "--liveodds-topic", "test.odds"])
 
     publisher = FakePublisher.last_instance
     assert publisher.checked_topics == ["test.game", "test.odds"]
