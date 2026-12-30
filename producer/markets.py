@@ -257,6 +257,19 @@ def price_from_chance(chance: float) -> float:
     return round(price, 2)
 
 
+def decided_by_score(market: Market, home_goals: int, away_goals: int) -> bool:
+    """True when the score so far already decides the market, whatever happens next: over a goal line
+    once there are more goals than the line, or both teams to score once both have scored."""
+    if market.market_type == "total" or market.market_type == "ht_total":
+        # Example: total 1.5 at 2-0 returns True (over has won); total 2.5 at 2-0 returns False
+        return home_goals + away_goals > float(market.line)
+
+    if market.market_type == "both_teams_score":
+        return home_goals > 0 and away_goals > 0
+
+    return False
+
+
 def is_decided(chances: dict[str, float]) -> bool:
     """True when one outcome is (almost) certain, e.g. over 1.5 after two goals."""
     decided = False

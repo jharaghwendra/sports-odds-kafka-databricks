@@ -1,0 +1,249 @@
+{
+  "event_id": "732cd13f-4104-4332-90fb-1b31c894494b",
+  "event_type": "liveodds",
+  "message_type": "odds_change",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0004",
+  "provider_event_time": "2026-12-29T15:02:29.000Z",
+  "producer_sequence": 32,
+  "producer": "live",
+  "match_status": {
+    "event_status": "live",
+    "stage": "first_half",
+    "reporting": true,
+    "score": {"home": 1, "away": 0},
+    "period_scores": [{"period": 1, "period_type": "regular_period", "home": 1, "away": 0}],
+    "clock": {"match_time": "2:29", "remaining_time_in_period": "42:31"},
+    "statistics": {
+      "yellow_cards": {"home": 1, "away": 0},
+      "red_cards": {"home": 0, "away": 0},
+      "yellow_red_cards": {"home": 0, "away": 0},
+      "corners": {"home": 0, "away": 0}
+    }
+  },
+  "betstop_reason": "goal",
+  "markets": [
+    {
+      "market_id": "fx-20261229T145000-0004-1x2",
+      "market_type": "1x2",
+      "specifiers": {},
+      "market_status": "suspended",
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0004-1x2-home",
+          "outcome": "home",
+          "price": 1.24,
+          "probability": 0.7687,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0004-1x2-draw",
+          "outcome": "draw",
+          "price": 6.86,
+          "probability": 0.1388,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0004-1x2-away",
+          "outcome": "away",
+          "price": 10.3,
+          "probability": 0.0925,
+          "active": true
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0004-double_chance",
+      "market_type": "double_chance",
+      "specifiers": {},
+      "market_status": "suspended",
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0004-double_chance-home_draw",
+          "outcome": "home_draw",
+          "price": 1.05,
+          "probability": 0.9075,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0004-double_chance-home_away",
+          "outcome": "home_away",
+          "price": 1.11,
+          "probability": 0.8612,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0004-double_chance-draw_away",
+          "outcome": "draw_away",
+          "price": 4.12,
+          "probability": 0.2313,
+          "active": true
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0004-draw_no_bet",
+      "market_type": "draw_no_bet",
+      "specifiers": {},
+      "market_status": "suspended",
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0004-draw_no_bet-home",
+          "outcome": "home",
+          "price": 1.07,
+          "probability": 0.8926,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0004-draw_no_bet-away",
+          "outcome": "away",
+          "price": 8.87,
+          "probability": 0.1074,
+          "active": true
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0004-total-1.5",
+      "market_type": "total",
+      "specifiers": {"total": "1.5"},
+      "market_status": "suspended",
+      "is_main_line": false,
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0004-total-1.5-over",
+          "outcome": "over",
+          "price": 1.01,
+          "probability": 0.9596,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0004-total-1.5-under",
+          "outcome": "under",
+          "price": 23.6,
+          "probability": 0.0404,
+          "active": true
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0004-total-2.5",
+      "market_type": "total",
+      "specifiers": {"total": "2.5"},
+      "market_status": "suspended",
+      "is_main_line": false,
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0004-total-2.5-over",
+          "outcome": "over",
+          "price": 1.15,
+          "probability": 0.8301,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0004-total-2.5-under",
+          "outcome": "under",
+          "price": 5.61,
+          "probability": 0.1699,
+          "active": true
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0004-total-3.5",
+      "market_type": "total",
+      "specifiers": {"total": "3.5"},
+      "market_status": "suspended",
+      "is_main_line": true,
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0004-total-3.5-over",
+          "outcome": "over",
+          "price": 1.53,
+          "probability": 0.6221,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0004-total-3.5-under",
+          "outcome": "under",
+          "price": 2.52,
+          "probability": 0.3779,
+          "active": true
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0004-both_teams_score",
+      "market_type": "both_teams_score",
+      "specifiers": {},
+      "market_status": "suspended",
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0004-both_teams_score-yes",
+          "outcome": "yes",
+          "price": 1.35,
+          "probability": 0.705,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0004-both_teams_score-no",
+          "outcome": "no",
+          "price": 3.23,
+          "probability": 0.295,
+          "active": true
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0004-ht_1x2",
+      "market_type": "ht_1x2",
+      "specifiers": {},
+      "market_status": "suspended",
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0004-ht_1x2-home",
+          "outcome": "home",
+          "price": 1.21,
+          "probability": 0.7856,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0004-ht_1x2-draw",
+          "outcome": "draw",
+          "price": 5.8,
+          "probability": 0.1641,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0004-ht_1x2-away",
+          "outcome": "away",
+          "price": 18.96,
+          "probability": 0.0502,
+          "active": true
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0004-ht_total-1.5",
+      "market_type": "ht_total",
+      "specifiers": {"total": "1.5"},
+      "market_status": "suspended",
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0004-ht_total-1.5-over",
+          "outcome": "over",
+          "price": 1.25,
+          "probability": 0.764,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0004-ht_total-1.5-under",
+          "outcome": "under",
+          "price": 4.04,
+          "probability": 0.236,
+          "active": true
+        }
+      ]
+    }
+  ]
+}

@@ -30,29 +30,36 @@ Every live-game message is one of four types: a `match_list` (once, before the f
 happened in one second) or a **delta_update** (corrected or deleted incidents), and every one carries the
 **header**: stage, match clock, bet status, scout connection and coverage.
 
+The live-odds topic has two **producers**, named in every message: `prematch` before kick-off and `live` from
+kick-off. An `odds_change` carries only the markets that changed, plus a `match_status` (score, clock, cards,
+corners) on every message.
+
 | When | Live-game topic | Live-odds topic |
 |---|---|---|
 | Kick-off − 10 min − 1 s | `match_list` (all matches, with their coverage level) | |
-| Kick-off − 10 min | `match_update` full (`pre_match`: teams, weather, pitch, coverage), then `lineup` (18 players per team) | `odds_change` every 2 minutes |
-| Late kick-off (10% of matches) | delta: stage `delayed`; kick-off 5–15 minutes later | pre-match `odds_change` goes on |
-| Kick-off | full (`stage_change`, `first_half`), now with attendance and kick-off team, and a `kick_off` incident | |
+| Kick-off − 10 min | `match_update` full (`pre_match`: teams, weather, pitch, coverage), then `lineup` (18 players per team) | prematch: `fixture_change` (`new`), the full `odds_change` (with expected totals and supremacy), then every 2 minutes a small drift |
+| Late kick-off (10% of matches) | delta: stage `delayed`; kick-off 5–15 minutes later | `fixture_change` (`start_time`); pre-match `odds_change` goes on |
+| Kick-off | full (`stage_change`, `first_half`), now with attendance and kick-off team, and a `kick_off` incident | prematch: `odds_change` with every market `handed_over`; then live: the full set |
+| Every 10 s, whole run | | `alive` from each producer (key `producer-prematch` / `producer-live`) |
 | Every minute | header-only delta: the clock (45+2 = minute 45, stoppage 2); deep coverage also possession at second 30 | |
-| Every 5–15 s | | `odds_change`: all markets, Poisson prices, 5% margin |
+| Every 5–15 s | | `odds_change`: the markets that changed, Poisson prices, 5% margin |
+| Bet stops in play | | 70% of them without a `reason`; it follows 4–10 s later as `betstop_reason` on an `odds_change`. The `odds_change` of a reopen carries `betting_status` `started` |
 | Deep coverage, all the time | deltas with `attack`, `dangerous_attack`, `ball_safe`, shots (on / off target, blocked, `woodwork`), `free_kick`, `goal_kick`, `throw_in`, `offside`, `injury`, with the changed stats and a pitch position for shots and free kicks | |
 | Dangerous attack (~4 a match) | deep: a `dangerous_attack` incident | `bet_stop` (`possible_goal`); markets reopen 20–40 s later, no goal |
-| Goal | delta: the goal **incident** with the new `score`, 3 s after the bet stop | `bet_stop` (`goal`); markets reopen 60 s later |
+| Goal | delta: the goal **incident** with the new `score`, 3 s after the bet stop | `bet_stop` (`goal`); markets reopen 60 s later; 20 s after the goal a `bet_settlement` (`market_decided`) for the overs and "both teams score" it decided |
 | 30–90 s after a goal or card | `delta_update`: the same incident with its player (and a goal's type and assist) | |
-| VAR (matches with a video referee: 10% of goals, 15% of straight reds, 25% of penalties) | delta `var_review`, then `var_decision` (`confirmed` / `overturned`); an overturned incident is then deleted with a `delta_update` | `bet_stop` (`var_review`) |
+| VAR (matches with a video referee: 10% of goals, 15% of straight reds, 25% of penalties) | delta `var_review`, then `var_decision` (`confirmed` / `overturned`); an overturned incident is then deleted with a `delta_update` | `bet_stop` (`var_review`); a cancelled goal that had settled markets early sends a `bet_settlement_rollback` |
 | Penalty (~0.27 a match) | delta `penalty_awarded` (foul / handball); a minute later a goal (`goal_type` `penalty`) or `penalty_missed` | `bet_stop` (`penalty`) |
 | Red card | delta: incident (`red_card`, or `yellow_red_card` for a second yellow) with `red_cards` | `bet_stop` (`red_card`); markets reopen 45 s later |
 | Yellow card, corner | delta: incident with `yellow_cards` / `corners` | |
 | Minutes 55–85 | delta `substitution` (player out, player in), 3–5 per team | |
 | Interruption (15% of matches) | header-only delta: stage `interrupted` with a reason, 2–6 minutes later back to the period's stage; the clock waits | `bet_stop` (`match_interrupted`); markets reopen after |
 | 45:00 / 90:00 | header-only delta: `added_minutes` (the minutes announced) | |
-| 45 + added time | full (`half_time`) | `odds_change` (half-time markets closed), `bet_settlement` (`half_time`) |
+| 45 + added time | full (`half_time`) | `odds_change` (half-time markets `deactivated`), `bet_settlement` (`half_time`, `certainty` `live`) |
 | 46th minute | full (`second_half`) and a `kick_off` incident | |
-| 90 + added time | full (`ended`) | `odds_change` (all closed), `bet_settlement` (`full_time`) |
-| After the last settlement | `match_stop` (`ended`, or `abandoned`) | |
+| 90 + added time | full (`ended`) | `odds_change` (all `deactivated`), `bet_settlement` (`full_time`, `live`) |
+| 5–15 minutes after the end | | prematch: every live settlement again with `certainty` `confirmed` (not the rolled-back ones), then an `odds_change` with `event_status` `closed` |
+| After the confirmation | `match_stop` (`ended`, or `abandoned`) | |
 
 Everything that happens in the same second goes out as **one delta**, with the totals it changed. The header's
 `bet_status` follows the odds feed: `open` while bets are open, `stopped` after a bet stop.
@@ -76,8 +83,8 @@ the open-play events and their stats; a `basic` match leaves those stats out (ab
 followed at the venue or on TV, and its expected latency follows from that. 20% of matches are `unconfirmed`
 until kick-off, and 20% have no VAR.
 
-Typical volume: 600–1,300 messages per match (deep matches the most), so the default 4 matches give about
-**2,800–4,000 messages** (7–10 MB).
+Typical volume: about 600 odds messages and 250–500 live-game messages per match (deep matches the most),
+plus an `alive` every 10 s per producer, so the default 4 matches give about **5,500–6,000 messages** (8–10 MB).
 
 ## Options at a glance
 
@@ -96,9 +103,11 @@ Typical volume: 600–1,300 messages per match (deep matches the most), so the d
 | `--goal-cancel-rate` | rate 0–1 | `0.05` | Share of goals deleted by VAR |
 | `--card-delete-rate` | rate 0–1 | `0.03` | Share of yellow cards entered by mistake and deleted |
 | `--recovery-rate` | rate 0–1 | `0` | Share of matches that get a recovery full update |
-| `--feed-health-rate` | rate 0–1 | `0` | Share of matches with a feed-health bet stop |
 | `--scout-disconnect-rate` | rate 0–1 | `0` | Share of matches whose scout goes offline for 2–5 minutes |
 | `--abandon-rate` | rate 0–1 | `0` | Share of matches abandoned in the second half |
+| `--producer-down-rate` | rate 0–1 | `0` | Chance that the live odds producer goes down once for 40–90 s |
+| `--incorrect-odds-rate` | rate 0–1 | `0` | Share of matches with wrong prices for 30–90 s, then cancelled bets |
+| `--late-goal-rate` | rate 0–1 | `0` | Share of goals the feed learns about 15–30 s late, then cancelled bets |
 | `--duplicates` | rate 0–1 | `0` | Share of records sent twice |
 | `--out-of-order` | rate 0–1 | `0` | Share of records swapped with a nearby record |
 | `--invalid-rate` | rate 0–1 | `0` | Share of records broken so they fail the contract |
@@ -191,13 +200,16 @@ the `synthetic-fault` header, so a test can check what the pipeline did with the
 | Goal cancelled | `--goal-cancel-rate` | `bet_stop(var_review)` and a `var_review`, then a `var_decision` (`overturned`) and a `delta_update` deleting the goal, with the corrected score | `goal_cancelled` |
 | Card deleted | `--card-delete-rate` | A yellow card entered by mistake: a `delta_update` deletes it 1–2 minutes later | `card_deleted` |
 | Recovery | `--recovery-rate` | A full update (`recovery`) is re-sent in the middle of a half | `recovery_update` |
-| Feed health | `--feed-health-rate` | `bet_stop(feed_health)` for 30–60 s (not about the match), then a recovery full update and new prices | `feed_health` |
 | Scout offline | `--scout-disconnect-rate` | `bet_stop(feed_health)` and a header-only delta with `scout_connected` false; for 2–5 minutes nothing is sent; on reconnect the held updates arrive late (old `recorded_at` and `match_clock`), then a recovery full update and new prices | `scout_disconnected`, `sent_after_reconnect` |
-| Abandoned | `--abandon-rate` | `bet_stop(match_interrupted)`, stage `interrupted` (reason `weather`), then `abandoned` and a `match_stop` (`abandoned`): every open market is void | `abandoned` |
+| Abandoned | `--abandon-rate` | `bet_stop(match_interrupted)` with `market_status` `deactivated`, stage `interrupted` (reason `weather`), then `abandoned` and a `match_stop` (`abandoned`): every open market is void (`event_abandoned`) | `abandoned` |
+| Odds producer down | `--producer-down-rate` | 20–35 minutes into the match the live producer stops for 40–90 s: no `alive`, no live odds, the header's `bet_status` is `stopped`. Then `alive` with `subscribed` false, a full `odds_change` per match (`producer_down`) and a `snapshot_complete` | `producer_down` |
+| Wrong prices | `--incorrect-odds-rate` | The `1x2` home and away prices are swapped for 30–90 s, then corrected, and a `bet_cancel` (`incorrect_odds`) with that time window. In 30% of cases, 2–5 minutes later: a `bet_cancel_rollback` and a cancel of the whole market (status `cancelled`) | `incorrect_odds`, `cancel_widened` |
+| Goal entered late | `--late-goal-rate` | The feed learns of a goal 15–30 s after it happened: a bet stop, the goal with the clock of the moment it happened, and 90 s later a `bet_cancel` (`goal_entered_late`) for the bets taken in between | `late_goal` |
+| Settlement rolled back | (with `--goal-cancel-rate`) | VAR cancels a goal that had settled markets early: `bet_settlement_rollback`, and the markets settle again later | `settlement_rolled_back` |
 
 ```powershell
-python -m producer --dry-run --seed 42 --knockout-rate 1 --recovery-rate 0.5 --feed-health-rate 0.5 `
-    --scout-disconnect-rate 0.5 --abandon-rate 0.25
+python -m producer --dry-run --seed 42 --knockout-rate 1 --recovery-rate 0.5 --scout-disconnect-rate 0.5 `
+    --abandon-rate 0.25 --producer-down-rate 1 --incorrect-odds-rate 0.5 --late-goal-rate 0.2
 ```
 
 ### `--duplicates`: exact re-sends
@@ -216,7 +228,7 @@ Breaks some records so they fail the contract. The pipeline must quarantine them
 
 | Fault | Applies to | What is wrong |
 |---|---|---|
-| `missing_fixture_id` | every message | Business key removed (for a `match_list`: from its first match) |
+| `missing_fixture_id` | every message except `alive` and `snapshot_complete` | Business key removed (for a `match_list`: from its first match) |
 | `wrong_schema_version` | every message | `schema_version` = `0.9` |
 | `invalid_json` | every message | Message text cut in half, so it can't be parsed |
 | `negative_clock` | `match_update` | Header `match_minute` = -1 |
@@ -224,9 +236,13 @@ Breaks some records so they fail the contract. The pipeline must quarantine them
 | `unknown_position` | `lineup` | First home player's `position` = `sweeper` |
 | `unknown_coverage_level` | `match_list` | First match's `coverage_level` = `premium` |
 | `unknown_stop_reason` | `match_stop` | `stop_reason` = `unknown` |
-| `non_positive_price` | `odds_change` | First price = 0.0 |
+| `unknown_producer` | every odds message | `producer` = `unknown` |
+| `non_positive_price` | `odds_change` with a priced market | First price = 0.0 |
 | `unknown_bet_stop_reason` | `bet_stop` | `reason` = `unknown` |
 | `unknown_settlement_result` | `bet_settlement` | First `result` = `unknown` |
+| `unknown_void_reason` | `bet_cancel` | `void_reason` = `unknown` |
+| `no_markets` | `bet_settlement_rollback`, `bet_cancel_rollback` | `markets` empty |
+| `unknown_change_type` | `fixture_change` | `change_type` = `unknown` |
 
 ### `--late-rate`: late arrivals
 
@@ -269,8 +285,9 @@ Output line format:
 {"topic":"sports.livegame.v1","key":"fx-20261226T143000-0001","value":{ "...message payload..." },"faults":[]}
 ```
 
-`value` is plain text for `invalid_json` records. `faults` lists any injected faults and scenarios. The
-`match_list` is the one record whose key is `match_list` instead of a fixture ID.
+`value` is plain text for `invalid_json` records. `faults` lists any injected faults and scenarios. Three
+kinds of record have no fixture ID as key: the `match_list` (key `match_list`), and `alive` and
+`snapshot_complete` (key `producer-prematch` or `producer-live`).
 
 > In Windows PowerShell 5.1, use `Out-File -Encoding utf8` rather than `>`. Plain `>` writes UTF-16, which
 > most JSON tools can't read. PowerShell 5.1 also shows the stderr summary in red; that isn't an error.
@@ -300,7 +317,7 @@ Read from `.env` (git-ignored). Command-line options take precedence.
 
 | Part | Content |
 |---|---|
-| Key | `fixture_id`, so all messages of a match go to the same partition, in order (`match_list` for the match list) |
+| Key | `fixture_id`, so all messages of a match go to the same partition, in order (`match_list` for the match list, `producer-prematch` / `producer-live` for `alive` and `snapshot_complete`) |
 | Value | JSON payload per the contract 2.0 schemas; `message_type` names the message within the topic, and `feed_type` the variant of a `match_update` |
 | Header `synthetic-fault` | Comma-separated injected faults and scenarios, e.g. `invalid_json,duplicate`. Only on such records. |
 
@@ -311,7 +328,8 @@ Read from `.env` (git-ignored). Command-line options take precedence.
 | [`simulator.py`](simulator.py) | The match timeline, second by second, and the message envelope |
 | [`fixture.py`](fixture.py) | The state of one match, and helpers such as the score per period and the minutes left |
 | [`players.py`](players.py) | The squads, the players on the pitch, who scores or is booked, substitutions |
-| [`messages.py`](messages.py) | Builds the body of each message type from the match state |
+| [`messages.py`](messages.py) | Builds the body of each live-game message type from the match state |
+| [`odds_messages.py`](odds_messages.py) | Builds the body of each odds message type: changed markets, `match_status`, settlements, cancels |
 | [`markets.py`](markets.py) | The markets, the Poisson pricing and the settlement rules |
 | [`faults.py`](faults.py) | Invalid records, duplicates, late and reordered records |
 | [`cli.py`](cli.py) | Options, pacing, dry-run printing and publishing |
@@ -322,12 +340,12 @@ Read from `.env` (git-ignored). Command-line options take precedence.
 Every run prints a summary to stderr:
 
 ```text
-Records: 2762 (livegame: 517 -> sports.livegame.v1, liveodds: 2245 -> sports.liveodds.v1)
-Scenarios: {'goal_cancelled': 0, 'card_deleted': 1, 'recovery_update': 0, 'feed_health': 0, ...}
-Faults:  invalid=24 {'wrong_schema_version': 3, 'negative_clock': 1, ...}, duplicates=51, late=32, reordered=0
-Pacing:  --speed 10, about 13 minutes
-[OK] Connected to the Kafka cluster; topics found. Publishing 2762 records...
-[OK] Delivered 2762 of 2762 records.
+Records: 5552 (livegame: 1056 -> sports.livegame.v1, liveodds: 4496 -> sports.liveodds.v1)
+Scenarios: {'goal_cancelled': 2, 'card_deleted': 1, 'recovery_update': 0, 'scout_disconnected': 0, ...}
+Faults:  invalid=55 {'wrong_schema_version': 16, 'unknown_producer': 13, ...}, duplicates=55, late=21, reordered=0
+Pacing:  --speed 10, about 18 minutes
+[OK] Connected to the Kafka cluster; topics found. Publishing 5552 records...
+[OK] Delivered 5552 of 5552 records.
 ```
 
 | Exit code | Meaning |
@@ -353,6 +371,7 @@ python -m producer --speed 10
 
 # Pipeline stress test: every scenario and fault at once
 python -m producer --seed 42 --fixtures 8 --recovery-rate 0.5 --abandon-rate 0.2 --goal-cancel-rate 0.2 `
-    --card-delete-rate 0.2 --feed-health-rate 0.5 --scout-disconnect-rate 0.5 `
+    --card-delete-rate 0.2 --scout-disconnect-rate 0.5 --producer-down-rate 1 `
+    --incorrect-odds-rate 0.5 --late-goal-rate 0.2 `
     --duplicates 0.05 --out-of-order 0.1 --invalid-rate 0.03 --late-rate 0.02
 ```

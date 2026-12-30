@@ -1,7 +1,7 @@
 """Build the message bodies of contract 2.0 (DD-21) from the state of a fixture.
 
 Live-game topic: match_list, lineup, match_update (feed_type full, delta or delta_update) and match_stop.
-Live-odds topic: odds_change, bet_stop and bet_settlement.
+The live-odds bodies are built in odds_messages.py.
 
 The envelope fields (event_id, event_type, message_type, schema_version, fixture_id, provider_event_time,
 producer_sequence) are added by the simulator when a message is sent. Every value is copied, so a message
@@ -16,36 +16,13 @@ from producer.fixture import (
     BASIC_STATS,
     BEFORE_KICK_OFF_STAGES,
     DEEP_STATS,
-    EXTRA_TIME_STAGES,
     PLAYING_STAGES,
-    REGULAR_TIME_STAGES,
     FixtureState,
-    first_half_score,
-    minutes_left_in_extra_time,
-    minutes_left_in_first_half,
-    minutes_left_in_regular_time,
-    regular_time_score,
-    team_goal_rate,
     total_score,
-)
-from producer.markets import (
-    ALL_MARKETS,
-    OUTCOMES,
-    Market,
-    final_score_table,
-    is_decided,
-    market_chances,
-    market_id,
-    market_key,
-    price_from_chance,
-    settle_outcome,
-    specifiers_of,
-    to_qualify_chances,
 )
 
 SPORT = "football"
 COUNTRY = "Synthland"
-PENALTY_HOME_CHANCE = 0.5  # a penalty shootout is treated as a coin toss when pricing
 FULL_PAGE_SIZE = 200  # a full update with more incidents than this is sent in several pages
 ENDED_STAGES = ("ended", "ended_after_extra_time", "ended_after_penalties", "abandoned")
 
@@ -68,7 +45,7 @@ def bet_status_of(fixture: FixtureState) -> str:
         # Example: before kick-off returns "not_started" (pre-match prices are offered, live betting is not)
         return "not_started"
 
-    if fixture.stage in ENDED_STAGES or not fixture.markets_open:
+    if fixture.stage in ENDED_STAGES or not fixture.markets_open or fixture.producer_down:
         return "stopped"
 
     return "open"
@@ -349,184 +326,6 @@ def match_list_body(fixtures: list[FixtureState]) -> dict:
 def match_stop_body(stop_reason: str) -> dict:
     # Example: match_stop_body("ended") returns {"stop_reason": "ended"}
     return {"stop_reason": stop_reason}
-
-
-# --- live-odds messages ------------------------------------------------------------------------------
-
-
-def offered_markets(fixture: FixtureState) -> list[Market]:
-    """Markets the fixture still offers: every market not yet settled (to_qualify only in knockout matches)."""
-    markets = []
-
-    for market in ALL_MARKETS:
-        if market.market_type == "to_qualify" and not fixture.knockout:
-            continue
-        if market_key(market) in fixture.settled_market_keys:
-            continue
-        markets.append(market)
-
-    # Example: after the half-time settlement, every market except ht_1x2 and ht_total
-    return markets
-
-
-def regular_time_table(fixture: FixtureState) -> list[tuple[int, int, float]]:
-    """Possible scores after 90 minutes, from the regular-time score and the minutes left."""
-    score = regular_time_score(fixture)
-    minutes = minutes_left_in_regular_time(fixture)
-    home_expected = team_goal_rate(fixture, "home") * minutes / 90
-    away_expected = team_goal_rate(fixture, "away") * minutes / 90
-
-    # Example: at 1-0 with 30 minutes left, the table starts with (1, 0, 0.36), (1, 1, 0.12), ...
-    return final_score_table(score["home"], score["away"], home_expected, away_expected)
-
-
-def first_half_table(fixture: FixtureState) -> list[tuple[int, int, float]]:
-    """Possible half-time scores."""
-    score = first_half_score(fixture)
-    minutes = minutes_left_in_first_half(fixture)
-    home_expected = team_goal_rate(fixture, "home") * minutes / 90
-    away_expected = team_goal_rate(fixture, "away") * minutes / 90
-
-    # Example: at 0-0 with 10 minutes of the first half left, (0, 0, 0.75) comes first
-    return final_score_table(score["home"], score["away"], home_expected, away_expected)
-
-
-def qualify_chances(fixture: FixtureState) -> dict[str, float]:
-    """Chance of each team going through, for to_qualify."""
-    if fixture.stage in REGULAR_TIME_STAGES:
-        # A draw after 90 minutes goes to extra time, which starts at 0-0 for this purpose.
-        minutes = minutes_left_in_extra_time(fixture)
-        home_expected = team_goal_rate(fixture, "home") * minutes / 90
-        away_expected = team_goal_rate(fixture, "away") * minutes / 90
-        extra_time_table = final_score_table(0, 0, home_expected, away_expected)
-        home_chance_after_draw = to_qualify_chances(extra_time_table, PENALTY_HOME_CHANCE)["home"]
-        chances = to_qualify_chances(regular_time_table(fixture), home_chance_after_draw)
-
-    elif fixture.stage in EXTRA_TIME_STAGES:
-        score = total_score(fixture)
-        minutes = minutes_left_in_extra_time(fixture)
-        home_expected = team_goal_rate(fixture, "home") * minutes / 90
-        away_expected = team_goal_rate(fixture, "away") * minutes / 90
-        table = final_score_table(score["home"], score["away"], home_expected, away_expected)
-        chances = to_qualify_chances(table, PENALTY_HOME_CHANCE)
-
-    else:
-        chances = {"home": PENALTY_HOME_CHANCE, "away": 1.0 - PENALTY_HOME_CHANCE}
-
-    # Example: {"home": 0.62, "away": 0.38}
-    return chances
-
-
-def odds_change_body(fixture: FixtureState, closing_scopes: tuple[str, ...] = ()) -> dict:
-    """All markets the fixture offers, with prices and a status.
-
-    A market whose scope is in closing_scopes is "closed" (its result is known and a settlement follows).
-    Otherwise it is "suspended" while bets are stopped or when its outcome is already certain, and
-    "active" when it can be bet on.
-    """
-    regular_table = regular_time_table(fixture)
-    half_table = first_half_table(fixture)
-    markets = []
-
-    for market in offered_markets(fixture):
-        if market.market_type == "to_qualify":
-            chances = qualify_chances(fixture)
-        elif market.scope == "first_half":
-            chances = market_chances(market, half_table)
-        else:
-            chances = market_chances(market, regular_table)
-
-        if market.scope in closing_scopes:
-            status = "closed"
-        elif not fixture.markets_open:
-            status = "suspended"
-        elif is_decided(chances):
-            status = "suspended"
-        else:
-            status = "active"
-
-        this_market_id = market_id(fixture.fixture_id, market)
-        outcomes = []
-
-        for outcome in OUTCOMES[market.market_type]:
-            outcomes.append(
-                {
-                    "outcome_id": this_market_id + "-" + outcome,
-                    "outcome": outcome,
-                    "price": price_from_chance(chances[outcome]),
-                }
-            )
-
-        markets.append(
-            {
-                "market_id": this_market_id,
-                "market_type": market.market_type,
-                "specifiers": specifiers_of(market),
-                "market_status": status,
-                "outcomes": outcomes,
-            }
-        )
-
-    # Example: {"markets": [{"market_id": "fx-...-1x2", "market_status": "active", "outcomes": [...]}, ...]}
-    return {"markets": markets}
-
-
-def bet_stop_body(reason: str) -> dict:
-    # Example: bet_stop_body("goal") returns {"reason": "goal", "market_group": "all"}
-    return {"reason": reason, "market_group": "all"}
-
-
-def outcome_result(fixture: FixtureState, market: Market, outcome: str) -> str:
-    """Won or lost (or void for draw no bet) from the score that counts for the market."""
-    if market.market_type == "to_qualify":
-        if outcome == fixture.qualified_side:
-            result = "won"
-        else:
-            result = "lost"
-    else:
-        if market.scope == "first_half":
-            score = first_half_score(fixture)
-        else:
-            score = regular_time_score(fixture)
-        result = settle_outcome(market.market_type, market.line, outcome, score["home"], score["away"])
-
-    # Example: "over" of total 2.5 after a 2-1 regular-time score returns "won"
-    return result
-
-
-def settlement_body(fixture: FixtureState, settlement_scope: str, scopes: tuple[str, ...]) -> dict:
-    """Settle every offered market whose scope is in `scopes`, and remember them as settled.
-
-    For settlement_scope "abandoned", every outcome is void.
-    """
-    markets = []
-
-    for market in offered_markets(fixture):
-        if market.scope not in scopes:
-            continue
-
-        this_market_id = market_id(fixture.fixture_id, market)
-        outcomes = []
-
-        for outcome in OUTCOMES[market.market_type]:
-            if settlement_scope == "abandoned":
-                result = "void"
-            else:
-                result = outcome_result(fixture, market, outcome)
-            outcomes.append({"outcome_id": this_market_id + "-" + outcome, "outcome": outcome, "result": result})
-
-        markets.append(
-            {
-                "market_id": this_market_id,
-                "market_type": market.market_type,
-                "specifiers": specifiers_of(market),
-                "outcomes": outcomes,
-            }
-        )
-        fixture.settled_market_keys.add(market_key(market))
-
-    # Example: {"settlement_scope": "half_time", "markets": [{"market_id": "fx-...-ht_1x2", ...}, ...]}
-    return {"settlement_scope": settlement_scope, "markets": markets}
 
 
 def time_text(moment) -> str:

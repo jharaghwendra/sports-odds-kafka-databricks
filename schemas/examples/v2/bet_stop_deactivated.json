@@ -1,0 +1,13 @@
+{
+  "event_id": "1793c62d-ebaa-4395-9b24-6df63b5822c9",
+  "event_type": "liveodds",
+  "message_type": "bet_stop",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0004",
+  "provider_event_time": "2026-12-29T16:49:55.001Z",
+  "producer_sequence": 590,
+  "producer": "live",
+  "reason": "match_interrupted",
+  "market_group": "all",
+  "market_status": "deactivated"
+}

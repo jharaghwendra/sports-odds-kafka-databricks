@@ -7,8 +7,17 @@ from datetime import datetime
 
 from producer import simulator
 from producer.fixture import DEEP_STATS
-from producer.simulator import MATCH_LIST_KEY, SimulationSettings
-from tests.helpers import full_states, is_update, make_records, payloads_of, play_one_match, records_for_fixture
+from producer.simulator import SimulationSettings
+from tests.helpers import (
+    full_states,
+    is_fixture_key,
+    is_update,
+    make_records,
+    payloads_of,
+    play_one_match,
+    reason_of_stop,
+    records_for_fixture,
+)
 
 SETTINGS = SimulationSettings(knockout_rate=0.5, interruption_rate=1.0, deep_coverage_rate=0.5, delay_rate=0.0)
 RECORDS = make_records(fixture_count=8, seed=21, settings=SETTINGS)
@@ -36,7 +45,7 @@ def matches(records) -> list[list[dict]]:
     """The payloads of each fixture, in order."""
     fixture_ids = []
     for record in records:
-        if record.key != MATCH_LIST_KEY and record.key not in fixture_ids:
+        if is_fixture_key(record.key) and record.key not in fixture_ids:
             fixture_ids.append(record.key)
 
     result = []
@@ -88,10 +97,10 @@ def deltas_with(payloads: list[dict], incident_type: str) -> list[tuple[int, dic
     return found
 
 
-def last_odds_message_before(payloads: list[dict], index: int) -> dict:
+def last_odds_index_before(payloads: list[dict], index: int) -> int:
     for earlier_index in range(index - 1, -1, -1):
         if payloads[earlier_index]["event_type"] == "liveodds":
-            return payloads[earlier_index]
+            return earlier_index
     raise AssertionError("no odds message before index " + str(index))
 
 
@@ -266,9 +275,9 @@ def test_a_penalty_stops_bets_and_ends_in_a_goal_a_miss_or_a_var_overturn(monkey
         payloads = play_with_many_events(seed, monkeypatch)
 
         for index, penalty in deltas_with(payloads, "penalty_awarded"):
-            bet_stop = last_odds_message_before(payloads, index)
-            assert bet_stop["message_type"] == "bet_stop"
-            assert bet_stop["reason"] == "penalty"
+            stop_index = last_odds_index_before(payloads, index)
+            assert payloads[stop_index]["message_type"] == "bet_stop"
+            assert reason_of_stop(payloads, stop_index) == "penalty"
 
             ending = None
             for later in payloads[index + 1 :]:
@@ -395,9 +404,9 @@ def test_an_interruption_stops_bets_then_play_goes_on_with_the_clock_where_it_wa
             if not is_update(payload, "delta") or payload["header"]["stage"] != "interrupted":
                 continue
 
-            bet_stop = last_odds_message_before(payloads, index)
-            assert bet_stop["message_type"] == "bet_stop"
-            assert bet_stop["reason"] == "match_interrupted"
+            stop_index = last_odds_index_before(payloads, index)
+            assert payloads[stop_index]["message_type"] == "bet_stop"
+            assert reason_of_stop(payloads, stop_index) == "match_interrupted"
             assert payload["header"]["match_clock"]["running"] is False
 
             resumed = payloads[index + 1]

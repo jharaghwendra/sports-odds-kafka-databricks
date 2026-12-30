@@ -191,3 +191,25 @@ class ScriptedRandom:
         if self.scripted_values:
             return self.scripted_values.pop(0)
         return 0.99
+
+
+def is_reason_message(payload: dict) -> bool:
+    """An odds_change sent while bets are stopped, only to give the reason of the bet stop."""
+    return payload["message_type"] == "odds_change" and "betstop_reason" in payload
+
+
+def reason_of_stop(payloads: list[dict], stop_index: int) -> str:
+    """The reason of a bet stop: on the bet_stop itself, or on the odds_change that follows it."""
+    bet_stop = payloads[stop_index]
+    if "reason" in bet_stop:
+        return bet_stop["reason"]
+
+    for later_index in range(stop_index + 1, len(payloads)):
+        if is_reason_message(payloads[later_index]):
+            return payloads[later_index]["betstop_reason"]
+    raise AssertionError("the reason of the bet stop never came")
+
+
+def is_fixture_key(key: str) -> bool:
+    """False for the records that belong to no fixture: the match list and the producers' messages."""
+    return key != "match_list" and not key.startswith("producer-")

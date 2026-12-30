@@ -191,7 +191,7 @@ def test_duplicate_is_an_exact_copy_sent_right_after_the_original():
 
 
 def test_duplicate_payload_is_a_separate_copy():
-    records = copy.deepcopy(ONE_MATCH[1:2])  # the pre-match full update (record 0 is the match list)
+    records = [first_update_of_type("full")]  # a fresh copy of the pre-match full update
     result = add_duplicates(records, Random(1), duplicate_rate=1.0, summary=FaultSummary())
 
     original_update = result[0]

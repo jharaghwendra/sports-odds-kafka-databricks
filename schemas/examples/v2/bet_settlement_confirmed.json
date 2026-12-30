@@ -1,0 +1,33 @@
+{
+  "event_id": "1373d57d-acc6-42f4-ab14-804f94cd313e",
+  "event_type": "liveodds",
+  "message_type": "bet_settlement",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0006",
+  "provider_event_time": "2026-12-29T16:58:47.000Z",
+  "producer_sequence": 1110,
+  "producer": "prematch",
+  "settlement_scope": "half_time",
+  "certainty": "confirmed",
+  "markets": [
+    {
+      "market_id": "fx-20261229T145000-0006-ht_1x2",
+      "market_type": "ht_1x2",
+      "specifiers": {},
+      "outcomes": [
+        {"outcome_id": "fx-20261229T145000-0006-ht_1x2-home", "outcome": "home", "result": "won"},
+        {"outcome_id": "fx-20261229T145000-0006-ht_1x2-draw", "outcome": "draw", "result": "lost"},
+        {"outcome_id": "fx-20261229T145000-0006-ht_1x2-away", "outcome": "away", "result": "lost"}
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0006-ht_total-1.5",
+      "market_type": "ht_total",
+      "specifiers": {"total": "1.5"},
+      "outcomes": [
+        {"outcome_id": "fx-20261229T145000-0006-ht_total-1.5-over", "outcome": "over", "result": "lost"},
+        {"outcome_id": "fx-20261229T145000-0006-ht_total-1.5-under", "outcome": "under", "result": "won"}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "event_id": "4d2c5286-7203-4877-b6f8-429da669d48f",
+  "event_type": "liveodds",
+  "message_type": "bet_cancel",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0002",
+  "provider_event_time": "2026-12-29T16:21:38.000Z",
+  "producer_sequence": 492,
+  "producer": "live",
+  "start_time": "2026-12-29T16:19:45.000Z",
+  "end_time": "2026-12-29T16:20:08.000Z",
+  "void_reason": "goal_entered_late",
+  "markets": [
+    {"market_id": "fx-20261229T145000-0002-1x2", "market_type": "1x2", "specifiers": {}},
+    {"market_id": "fx-20261229T145000-0002-double_chance", "market_type": "double_chance", "specifiers": {}},
+    {"market_id": "fx-20261229T145000-0002-draw_no_bet", "market_type": "draw_no_bet", "specifiers": {}},
+    {"market_id": "fx-20261229T145000-0002-total-3.5", "market_type": "total", "specifiers": {"total": "3.5"}}
+  ]
+}

@@ -368,10 +368,13 @@ bronze.sports_events ──┬──► silver.match_events ──┬──► s
                        │                         │   (upsert + soft delete)
                        │                         ├──► silver.match_lineups ────► gold.dim_player
                        │                         └──► silver.fixture_list ─────► gold.feed_coverage
-                       ├──► silver.odds_change_outcomes ──┬──► gold.live_odds_current
-                       │                                  ├──► gold.bookmaker_live_metrics
-                       ├──► silver.bet_stops ─────────────┴──► gold.market_availability
-                       ├──► silver.bet_settlement_outcomes ──► gold.settlement_results
+                       ├──► silver.odds_change_outcomes ──► silver.odds_market_state ──┬──► gold.live_odds_current
+                       │                                     (merged, DD-22)           ├──► gold.bookmaker_live_metrics
+                       ├──► silver.bet_stops ──────────────────────────────────────────┴──► gold.market_availability
+                       ├──► silver.bet_settlement_outcomes ──┬──► gold.settlement_results
+                       ├──► silver.bet_settlement_rollbacks ─┤
+                       ├──► silver.bet_cancels ──────────────┴──► gold.bet_cancellations
+                       ├──► silver.producer_status ──────────────► gold.producer_availability
                        └──► silver.sports_events_quarantine
 ```
 
@@ -384,9 +387,14 @@ bronze.sports_events ──┬──► silver.match_events ──┬──► s
 | `silver.match_incidents` | One incident | `incident_id` | Merge of `match_events` (DD-22): inserted from a delta, corrected by a `delta_update` (player, goal type, assist), soft-deleted by a `delta_update` or by a newer full update that no longer lists it (`is_deleted`, `deleted_at`). Keeps `match_clock`, `recorded_at` and the arrival time, so late entries are visible, the pitch position (`position_x`, `position_y`), and the type-specific fields (`player_id`, `goal_type`, `assist_player_id`, `penalty_reason`, `player_out_id` / `player_in_id`, `var_subject`, `var_outcome`, `reviewed_incident_id`). |
 | `silver.match_lineups` | One player of one fixture | `(fixture_id, player_id)` | `lineup` messages: team side, name, shirt number, position, starter. |
 | `silver.fixture_list` | One fixture | `fixture_id` | `match_list` entries (teams, competition, scheduled start, coverage level), closed by its `match_stop` (`stop_reason`, `stopped_at`). |
-| `silver.odds_change_outcomes` | One outcome of one market of one `odds_change` | `(event_id, outcome_id)` | Odds topic, 2.0. Market status, `total` line as a decimal, price. |
-| `silver.bet_stops` | One `bet_stop` | `event_id` | Odds topic, 2.0. Reason. |
-| `silver.bet_settlement_outcomes` | One outcome of one settled market | `(event_id, outcome_id)` | Odds topic, 2.0. Result, settlement scope. |
+| `silver.odds_change_outcomes` | One outcome (or one market without outcomes) of one `odds_change` | `(event_id, market_id, outcome_id)` | Odds topic, 2.0. Producer, market status, main line, `total` line as a decimal, price, probability, `active`; the `match_status` flattened (event status, score, clock, cards, corners); `betstop_reason`, `betting_status`, expected totals and supremacy. |
+| `silver.odds_market_state` | One market | `market_id` | Merge of `odds_change_outcomes` (DD-22): the latest status, main line and outcome prices per market and the producer and sequence they came from. A full set replaces every market of the fixture. |
+| `silver.bet_stops` | One `bet_stop` | `event_id` | Odds topic, 2.0. Producer, market status (`suspended` / `deactivated`), reason: the one in the message, or the `betstop_reason` of the next `odds_change` of the fixture (with a flag that it came later). |
+| `silver.bet_settlement_outcomes` | One outcome of one settled market | `(event_id, outcome_id)` | Odds topic, 2.0. Result, void factor and reason, settlement scope, `certainty`. A `confirmed` row supersedes the `live` one of the same market; a rolled-back market is marked. |
+| `silver.bet_settlement_rollbacks` | One market of one rollback | `(event_id, market_id)` | `bet_settlement_rollback` messages. |
+| `silver.bet_cancels` | One market of one cancel or cancel rollback | `(event_id, market_id)` | `bet_cancel` and `bet_cancel_rollback`: void reason, the `start_time` / `end_time` window (NULL for the whole market), and whether it is a rollback. |
+| `silver.producer_status` | One `alive` or `snapshot_complete` | `event_id` | Producer, `subscribed`, recovery ID; gaps longer than 10 s between `alive` messages mark an outage. |
+| `silver.fixture_changes` | One `fixture_change` | `event_id` | Change type (`new`, `start_time`) and the new start time. |
 | `silver.sports_events_quarantine` | One rejected record | — | As today, with new reason codes for 2.0 (unknown message or feed type, header, stage, totals, market or outcome rules), defined in DD-05 in Phase 8c. |
 
 ### Gold, wave 1 (Phase 8d)
@@ -401,14 +409,17 @@ bronze.sports_events ──┬──► silver.match_events ──┬──► s
 | `gold.feed_coverage` | Fixture | `fixture_id` | Coverage level and source (venue / TV), expected latency, VAR, confirmed before kick-off or not, late kick-off, scout disconnects and their minutes, stop reason. |
 | `gold.live_odds_current` | Outcome of a market | `(fixture_id, market_id, outcome_id)` | Current price board with market status (SCD 1). |
 | `gold.market_availability` | Market and suspension interval | `(fixture_id, market_id, suspended_from)` | Time suspended vs open, reason (including penalty, VAR review and the interruption reason), time to reopen after a goal. |
-| `gold.settlement_results` | Settled outcome | `(fixture_id, market_id, outcome_id)` | Won / lost / void, delay from the end of the period to settlement, void rate. |
+| `gold.settlement_results` | Settled outcome | `(fixture_id, market_id, outcome_id)` | Won / lost / void factor, live and confirmed result and the delay to each, early (`market_decided`) settlements, rollbacks, void rate. |
+| `gold.bet_cancellations` | Cancelled market and window | `(fixture_id, market_id, start_time)` | Bets cancelled for wrong prices or a late goal, net of cancel rollbacks, and the minutes the window covers. |
+| `gold.producer_availability` | Producer outage | `(producer, down_from)` | Outages seen from missing `alive`, their length, and the time to `snapshot_complete`. |
 | `gold.bookmaker_live_metrics` | 5-minute window, sport, competition, market type | window + dimensions | Activity and margin per market type. |
 | `gold.pipeline_quality_metrics`, `gold.kafka_partition_progress` | As today | As today | Feed health, now also per message type. |
 
 ### Gold, wave 2 (later phase)
 
-`gold.odds_movement` (opening, closing, minimum and maximum price per outcome), `gold.settlement_reconciliation`
-(provider result vs the result from the final score), `gold.daily_match_kpis` (matches, goals, void rate,
+`gold.odds_movement` (opening, closing, minimum and maximum price per outcome, pre-match drift),
+`gold.settlement_reconciliation` (provider result vs the result from the final score, live vs confirmed),
+`gold.bettable_minutes` (minutes each market was open per match), `gold.daily_match_kpis` (matches, goals, void rate,
 suspension share), `gold.var_kpis` (reviews and overturn rate per subject and competition), `gold.player_stats`
 (goals, assists, cards per player), `gold.shot_map` (shots and goals by pitch zone, deep matches),
 `gold.attack_pressure` (attacks and dangerous attacks per team and 5-minute window, deep matches).

@@ -103,8 +103,9 @@ class FixtureState:
     abandon_second: int | None = None  # second of the second half at which the match is abandoned
     recovery_period: int | None = None  # a recovery full update is re-sent in this period ...
     recovery_second: int = 0  # ... at this second
-    feed_health_period: int | None = None  # a feed-health bet stop happens in this period ...
-    feed_health_second: int = 0
+    incorrect_odds_period: int | None = None  # one market is priced wrongly in this period ...
+    incorrect_odds_second: int = 0  # ... from this second ...
+    incorrect_odds_seconds: int = 0  # ... for this many seconds
     disconnect_period: int | None = None  # the scout loses its connection in this period ...
     disconnect_second: int = 0
     disconnect_seconds: int = 0  # ... for this many seconds
@@ -131,10 +132,27 @@ class FixtureState:
     var_target_id: str | None = None  # the incident the video referee is reviewing
 
     markets_open: bool = True  # False after a bet_stop, until the markets reopen
-    feed_problem: bool = False  # True during a feed-health problem: markets cannot reopen
     scout_connected: bool = True  # False while the scout is offline: updates are held back
     held_updates: list[tuple[str, dict, list[str]]] = field(default_factory=list)  # (feed_type, body, tags)
+
+    # The odds side.
+    odds_producer: str = "prematch"  # who prices the match: "prematch" until kick-off, then "live"
+    price_drift: float = 0.0  # before kick-off, prices drift a little: home expectation x (1 + drift)
+    sent_markets: dict = field(default_factory=dict)  # market key -> what was last sent (to send only changes)
     settled_market_keys: set = field(default_factory=set)
+    early_settled_keys: set = field(default_factory=set)  # settled before the end because already decided
+    cancelled_market_keys: set = field(default_factory=set)  # every bet cancelled; no longer offered
+    live_settlements: list[dict] = field(default_factory=list)  # live settlement bodies, confirmed after the match
+    last_bet_stop_reason: str | None = None
+    reason_pending: str | None = None  # a bet_stop sent without its reason: the reason follows ...
+    reason_due_at: datetime | None = None  # ... on an odds_change at this time
+    reopened_at: datetime | None = None  # when the markets last reopened after a bet stop
+    producer_down: bool = False  # True while the live producer is down: no odds messages
+    odds_closed: bool = False  # True once the results are confirmed
+    wrong_market_key: str | None = None  # the market priced wrongly right now (incorrect-odds scenario)
+    wrong_since: datetime | None = None
+    cancel_window: tuple | None = None  # (start, end) of the last incorrect-odds bet_cancel
+    late_goal: dict | None = None  # a goal the feed learns about late: when it happened and its match clock
 
     # The delta being collected for the current second: everything that happens in one second goes out
     # as one match_update (feed_type delta), like the real feed batches its events.

@@ -9,7 +9,7 @@ import pytest
 
 from producer import cli
 from producer.kafka_publisher import PublishError
-from tests.helpers import make_records
+from tests.helpers import is_fixture_key, make_records
 
 DRY_RUN_ARGS = ["--dry-run", "--seed", "42", "--fixtures", "1", "--start-time", "2026-01-01T15:00:00Z"]
 
@@ -228,7 +228,7 @@ def test_dry_run_prints_one_json_line_per_record(capsys):
     for line in lines:
         parsed = json.loads(line)
         assert set(parsed.keys()) == {"topic", "key", "value", "faults"}
-        assert parsed["key"] in ("match_list", "fx-20260101T150000-0001")
+        assert parsed["key"] in ("match_list", "producer-prematch", "producer-live", "fx-20260101T150000-0001")
         assert parsed["value"]["schema_version"] == "2.0"
 
 
@@ -242,11 +242,14 @@ def test_summary_reports_scenarios(capsys):
 
 
 def first_key(capsys, argv: list[str]) -> str:
-    """Run a dry run and return the Kafka key (the fixture_id) of the first record after the match_list."""
+    """Run a dry run and return the Kafka key (the fixture_id) of the first record of a fixture."""
     cli.main(argv)
-    lines = capsys.readouterr().out.splitlines()
-    assert json.loads(lines[0])["key"] == "match_list"
-    return json.loads(lines[1])["key"]
+
+    for line in capsys.readouterr().out.splitlines():
+        key = json.loads(line)["key"]
+        if is_fixture_key(key):
+            return key
+    raise AssertionError("no fixture record")
 
 
 def test_fixture_ids_come_from_the_start_time_by_default(capsys):

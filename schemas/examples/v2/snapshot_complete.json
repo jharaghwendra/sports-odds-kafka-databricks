@@ -1,0 +1,10 @@
+{
+  "event_id": "70f501aa-ef22-44cd-9028-162ae4e27194",
+  "event_type": "liveodds",
+  "message_type": "snapshot_complete",
+  "schema_version": "2.0",
+  "provider_event_time": "2026-12-29T15:24:53.000Z",
+  "producer_sequence": 208,
+  "producer": "live",
+  "recovery_id": 1
+}

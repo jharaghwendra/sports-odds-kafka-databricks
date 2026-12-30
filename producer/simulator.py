@@ -10,11 +10,19 @@ type in three variants, each with a header (stage, clock, bet status, coverage) 
                   with the corrected totals
 Around them: match_list (the day's matches, once), lineup (both squads) and match_stop (the feed ends).
 
+The live-odds topic follows the shape of a real live odds feed (odds_messages.py): two producers, prematch
+before kick-off and live from kick-off; an odds_change carries only the markets that changed, with the
+match status; settlements come live and are confirmed after the match; each producer sends alive every
+10 seconds.
+
 A match, as the feed sends it
 -----------------------------
     before the first match   match_list
-    kick-off - 10 min   full (pre_match) + lineup + odds_change every 2 minutes
-    kick-off            full (first_half) + kick_off incident; a late kick-off is a full (delayed) first
+    kick-off - 10 min   full (pre_match) + lineup + fixture_change(new) + prematch odds_change every 2 minutes
+                        (only the markets whose price drifted)
+    kick-off            full (first_half) + kick_off incident; the prematch producer hands every market
+                        over, the live producer sends every price; a late kick-off is a full (delayed) and a
+                        fixture_change(start_time) first
     every second        random events, at realistic rates per 90 minutes. Each one is an incident with its
                         own ID, match clock (54:12) and entry time, sent in a delta with the totals it changed:
                           goal         bet_stop(goal) -> delta with the score 3 s later -> odds reopen 60 s
@@ -35,20 +43,30 @@ A match, as the feed sends it
     55-85 minutes       substitutions, 3 to 5 per team, in 2 or 3 windows (sometimes one at half time)
     once, sometimes     interruption: bet_stop(match_interrupted) -> stage interrupted with a reason
                         -> 2-6 minutes later back to play, odds reopen
-    every 5-15 s        odds_change while the markets are open
-    45 + added time     full (half_time) -> odds_change (half-time markets closed) -> bet_settlement(half_time)
-    90 + added time     full (ended) -> odds_change (all closed) -> bet_settlement(full_time) -> match_stop;
-                        a level knockout match goes to extra time and penalties first
+    every 5-15 s        odds_change with the markets that changed, while the markets are open
+    bet stops           most in-play bet_stops come without a reason; an odds_change gives it 4-10 s later.
+                        A reopen sends every price; odds_change messages in the next 15 s carry
+                        betting_status (why bets had stopped)
+    a market decided    over 1.5 after the second goal (or both teams to score): settled 20 s after the goal
+    45 + added time     full (half_time) -> odds_change (half-time markets deactivated) -> bet_settlement(half_time)
+    90 + added time     full (ended) -> odds_change (all deactivated) -> bet_settlement(full_time); a level
+                        knockout match goes to extra time and penalties first
+    5-15 min later      every settlement again, certainty confirmed -> odds_change (closed) -> match_stop
 
 Scenarios (valid data that the pipeline must handle; listed in the record's synthetic-fault header):
-    goal_cancelled        VAR deletes a goal: delta_update with the corrected score
-    card_deleted          a yellow card entered by mistake is deleted
-    recovery_update       the feed re-sends a full update in the middle of a half
-    feed_health           bets stop for a feed problem, not for the match; a recovery full update follows
-    scout_disconnected    the scout goes offline for 2-5 minutes: bets stop, the updates of that time are
-                          held back and sent on reconnect (sent_after_reconnect), with their original
-                          match clock and entry time, followed by a full update
-    abandoned             the match stops in the second half; every open market is void
+    goal_cancelled          VAR deletes a goal: delta_update with the corrected score
+    settlement_rolled_back  ... and a market the goal had decided is rolled back (bet_settlement_rollback)
+    card_deleted            a yellow card entered by mistake is deleted
+    recovery_update         the feed re-sends a full update in the middle of a half
+    scout_disconnected      the scout goes offline for 2-5 minutes: bets stop, the updates of that time are
+                            held back and sent on reconnect (sent_after_reconnect), with their original
+                            match clock and entry time, followed by a full update
+    abandoned               the match stops in the second half; every open market is refunded
+    producer_down           the live odds producer sends nothing for 40-90 s (no alive either); it comes back
+                            with alive(subscribed false), every price again, then snapshot_complete
+    incorrect_odds          1x2 is priced wrongly for 30-90 s; the bets taken meanwhile are cancelled
+    cancel_widened          ... and sometimes all bets on it: rollback of the cancel, a new one without a window
+    late_goal               the feed learns about a goal 15-30 s late; bets taken meanwhile are cancelled
 
 Every fixture is simulated on its own; the messages of all fixtures are then sorted by event time, as a
 live feed would interleave them. producer_sequence goes up by 1 for every message of a fixture, across
@@ -57,6 +75,7 @@ both topics, so the pipeline can always tell which message is newer (DD-15).
 
 from __future__ import annotations
 
+import copy
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -66,26 +85,40 @@ from producer.fixture import (
     FixtureState,
     add_goal,
     find_incident,
+    first_half_score,
     last_incident_of,
     other_side,
+    regular_time_score,
     team_goal_rate,
     total_score,
 )
+from producer.markets import Market, decided_by_score, market_id, market_key
 from producer.messages import (
     STATS_OF_INCIDENT,
     add_to_delta,
-    bet_stop_body,
     correction_body,
     full_update_pages,
     header_body,
     lineup_body,
+    match_clock_text,
     match_list_body,
     match_stop_body,
     new_incident,
-    odds_change_body,
     remove_incident,
-    settlement_body,
     time_text,
+)
+from producer.odds_messages import (
+    bet_cancel_body,
+    bet_cancel_rollback_body,
+    bet_stop_body,
+    confirmed_copy,
+    find_market,
+    fixture_change_body,
+    markets_in_scopes,
+    odds_change_body,
+    offered_markets,
+    references_body,
+    settlement_body,
 )
 from producer.players import (
     CARD_WEIGHTS,
@@ -213,9 +246,31 @@ REOPEN_AFTER_PENALTY_MISS = 20  # after the kick
 PLAYER_UPDATE_DELAY = (30, 90)  # the player of a goal or card is added this long after the incident
 CARD_DELETE_DELAY = (60, 120)
 REOPEN_AFTER_ALARM = (20, 40)
-FEED_HEALTH_SECONDS = (30, 60)  # how long a feed-health problem lasts
 DISCONNECT_SECONDS = (120, 300)  # how long the scout stays offline
 INTERRUPTION_SECONDS = (120, 360)  # how long play stops in an interruption
+
+# The odds side.
+PRODUCER_NAMES = ("prematch", "live")
+PRODUCER_KEY_PREFIX = "producer-"  # Kafka key of alive and snapshot_complete, e.g. "producer-live"
+ALIVE_EVERY_SECONDS = 10  # every producer sends an alive message this often
+PRODUCER_DOWN_START_MINUTES = (20, 35)  # the live producer goes down this long after the scheduled kick-off ...
+PRODUCER_DOWN_SECONDS = (40, 90)  # ... for this long
+SNAPSHOT_COMPLETE_DELAY = 5  # seconds after the producer is back: every recovery odds_change has been sent
+RECOVERY_ID = 1
+REASON_LATER_CHANCE = 0.7  # share of in-play bet stops sent without a reason; it follows on an odds_change
+REASON_LATER_REASONS = ("possible_goal", "goal", "red_card", "penalty", "var_review")
+BETSTOP_REASON_DELAY = (4, 10)
+BETTING_STATUS_SECONDS = 15  # odds_change messages this soon after a reopen still say why bets had stopped
+PRE_MATCH_DRIFT_STEP = 0.01  # pre-match prices move a little every 2 minutes ...
+MAX_PRE_MATCH_DRIFT = 0.05  # ... but never far from the model
+EARLY_SETTLEMENT_DELAY = 20  # a market decided by a goal is settled this long after the goal
+CONFIRM_DELAY_SECONDS = (300, 900)  # the confirmed settlements follow 5 to 15 minutes after the final whistle
+LATE_GOAL_DELAY = (15, 30)  # late goal: the feed learns about the goal this long after it happened ...
+LATE_BETS_CANCEL_DELAY = 90  # ... and cancels the bets taken in between this long after the bet stop
+INCORRECT_ODDS_SECONDS = (30, 90)  # how long a market is priced wrongly
+WRONG_MARKET_KEY = "1x2"  # the market that is priced wrongly (never settled before the end)
+CANCEL_WIDEN_CHANCE = 0.3  # share of incorrect-odds cancels that are widened to every bet on the market
+CANCEL_WIDEN_DELAY = (120, 300)
 
 SECONDS_BETWEEN_PENALTIES = 60
 PENALTY_SCORED_CHANCE = 0.75
@@ -279,9 +334,11 @@ class SimulationSettings:
     goal_cancel_rate: float = 0.05  # share of goals deleted by VAR (in matches with VAR)
     card_delete_rate: float = 0.03  # share of yellow cards entered by mistake and deleted
     recovery_rate: float = 0.0  # share of fixtures that get a recovery full update
-    feed_health_rate: float = 0.0  # share of fixtures that get a feed-health bet stop
     scout_disconnect_rate: float = 0.0  # share of fixtures whose scout goes offline for a few minutes
     abandon_rate: float = 0.0  # share of fixtures abandoned in the second half
+    producer_down_rate: float = 0.0  # chance that the live odds producer goes down once in the run
+    incorrect_odds_rate: float = 0.0  # share of fixtures in which one market is priced wrongly for a while
+    late_goal_rate: float = 0.0  # share of goals the feed learns about late (bets taken meanwhile are cancelled)
 
 
 @dataclass
@@ -292,6 +349,8 @@ class SimulationContext:
     settings: SimulationSettings
     livegame_topic: str
     liveodds_topic: str
+    producer_down_from: datetime | None = None  # the live producer is down from this moment ...
+    producer_back_at: datetime | None = None  # ... until this one (then a recovery follows)
 
 
 # --- Creating fixtures -------------------------------------------------------------------------------
@@ -457,9 +516,10 @@ def create_fixtures(
         fixture.recovery_period = moment[0]
         fixture.recovery_second = moment[1]
 
-        moment = choose_scenario_moment(rng, settings.feed_health_rate, scenario_periods)
-        fixture.feed_health_period = moment[0]
-        fixture.feed_health_second = moment[1]
+        moment = choose_scenario_moment(rng, settings.incorrect_odds_rate, scenario_periods)
+        fixture.incorrect_odds_period = moment[0]
+        fixture.incorrect_odds_second = moment[1]
+        fixture.incorrect_odds_seconds = rng.randint(INCORRECT_ODDS_SECONDS[0], INCORRECT_ODDS_SECONDS[1])
 
         moment = choose_scenario_moment(rng, settings.scout_disconnect_rate, scenario_periods)
         fixture.disconnect_period = moment[0]
@@ -487,6 +547,17 @@ def new_event_id(rng: Random) -> str:
     return str(uuid.UUID(int=rng.getrandbits(128), version=4))
 
 
+def live_producer_is_down(context: SimulationContext, moment: datetime) -> bool:
+    """True while the live odds producer sends nothing: from the outage until 1 second after it is back,
+    when its recovery odds go out."""
+    if context.producer_down_from is None:
+        # Example: a run without an outage returns False
+        return False
+
+    recovered_at = context.producer_back_at + timedelta(seconds=1)
+    return context.producer_down_from <= moment < recovered_at
+
+
 def send(
     context: SimulationContext,
     fixture: FixtureState,
@@ -494,12 +565,14 @@ def send(
     message_type: str,
     body: dict,
     at: datetime | None = None,
-) -> OutgoingRecord:
+    producer: str | None = None,
+) -> OutgoingRecord | None:
     """Add the envelope to a message body and store the message as an outgoing record of the fixture.
 
     A delta still being collected goes out first, so messages always leave in the order things happened.
     `at` is the event time (default: now). Messages sent at the same moment are spaced 1 millisecond
-    apart, so event time always moves forward.
+    apart, so event time always moves forward. An odds message names its producer (default: the one
+    pricing the fixture now); nothing is sent while that is the live producer and it is down.
     """
     flush_delta(context, fixture)
 
@@ -507,6 +580,13 @@ def send(
         event_time = fixture.current_time
     else:
         event_time = at
+
+    if producer is None:
+        producer = fixture.odds_producer
+
+    if event_type == "liveodds" and producer == "live" and live_producer_is_down(context, event_time):
+        # Example: an odds_change during the outage returns None
+        return None
 
     if fixture.last_event_time is not None and event_time <= fixture.last_event_time:
         event_time = fixture.last_event_time + timedelta(milliseconds=1)
@@ -524,13 +604,14 @@ def send(
         "producer_sequence": fixture.sequence,
     }
 
-    for field_name in body:
-        payload[field_name] = body[field_name]
-
     if event_type == "livegame":
         topic = context.livegame_topic
     else:
         topic = context.liveodds_topic
+        payload["producer"] = producer
+
+    for field_name in body:
+        payload[field_name] = body[field_name]
 
     record = OutgoingRecord(topic=topic, key=fixture.fixture_id, payload=payload)
     fixture.records.append(record)
@@ -674,46 +755,222 @@ def send_incident(context: SimulationContext, fixture: FixtureState, incident: d
     queue_delta(context, fixture, incident, stat_names, changes_score, changes_penalty_score, tags)
 
 
-def send_odds(context: SimulationContext, fixture: FixtureState, closing_scopes: tuple[str, ...] = ()):
-    # Example: send_odds(context, fixture, ("first_half",)) sends prices with the half-time markets closed
-    return send(context, fixture, "liveodds", "odds_change", odds_change_body(fixture, closing_scopes))
+def add_tags(record: OutgoingRecord | None, tags: tuple[str, ...]) -> None:
+    """Add scenario names to a record's synthetic-fault list (nothing if the record was not sent)."""
+    if record is None:
+        return
+
+    for tag in tags:
+        record.faults.append(tag)
 
 
-def send_bet_stop(context: SimulationContext, fixture: FixtureState, reason: str) -> OutgoingRecord | None:
+def betting_status_now(fixture: FixtureState) -> str | None:
+    """Right after a reopen, odds_change messages still say why bets had stopped."""
+    if fixture.reopened_at is None or fixture.last_bet_stop_reason is None:
+        return None
+
+    seconds_since_reopen = (fixture.current_time - fixture.reopened_at).total_seconds()
+
+    if seconds_since_reopen < BETTING_STATUS_SECONDS:
+        # Example: 5 seconds after a goal's bet stop ended returns "goal"
+        return fixture.last_bet_stop_reason
+    return None
+
+
+def send_odds(
+    context: SimulationContext,
+    fixture: FixtureState,
+    full: bool = False,
+    closing_scopes: tuple[str, ...] = (),
+    handing_over: bool = False,
+    betstop_reason: str | None = None,
+    force: bool = False,
+    producer: str | None = None,
+    tags: tuple[str, ...] = (),
+) -> OutgoingRecord | None:
+    """Send an odds_change with the markets that changed (all of them when full).
+
+    Nothing is sent when nothing changed, unless force is set (an odds_change about the match status only)
+    or a bet-stop reason is due. Returns the record, or None when nothing was sent.
+    """
+    body = odds_change_body(fixture, full, closing_scopes, handing_over, betstop_reason, betting_status_now(fixture))
+    has_news = full or force or betstop_reason is not None or len(body["markets"]) > 0
+
+    if not has_news:
+        # Example: at half time the prices do not move, so a second odds_change returns None
+        return None
+
+    record = send(context, fixture, "liveodds", "odds_change", body, producer=producer)
+    add_tags(record, tags)
+    return record
+
+
+def send_bet_stop(
+    context: SimulationContext, fixture: FixtureState, reason: str, market_status: str | None = None
+) -> OutgoingRecord | None:
     """Stop all bets until the markets reopen.
 
-    While the scout is offline, the trading side does not know what happens on the pitch, so match events
-    send no bet stop (the markets are already stopped). Returns None in that case.
+    During play, the reason of a bet stop is often not known at once: the bet_stop then comes without
+    it, and an odds_change carries it a few seconds later. While the scout is offline, the trading side
+    does not know what happens on the pitch, so match events send no bet stop (the markets are already
+    stopped). Returns None in that case.
     """
     if not fixture.scout_connected and reason != "feed_health":
         # Example: a goal while the scout is offline returns None
         return None
 
     fixture.markets_open = False
-    return send(context, fixture, "liveodds", "bet_stop", bet_stop_body(reason))
+    fixture.last_bet_stop_reason = reason
+    sent_reason = reason
+
+    if reason in REASON_LATER_REASONS and context.rng.random() < REASON_LATER_CHANCE:
+        sent_reason = None
+        fixture.reason_pending = reason
+        fixture.reason_due_at = fixture.current_time + timedelta(seconds=random_delay(context, BETSTOP_REASON_DELAY))
+
+    return send(context, fixture, "liveodds", "bet_stop", bet_stop_body(sent_reason, market_status))
 
 
-def send_settlement(context: SimulationContext, fixture: FixtureState, settlement_scope: str, scopes: tuple[str, ...]):
-    body = settlement_body(fixture, settlement_scope, scopes)
+def send_late_reason(context: SimulationContext, fixture: FixtureState) -> None:
+    """The reason of a bet_stop sent without one, on an odds_change while bets are still stopped."""
+    if fixture.reason_due_at is None or fixture.current_time < fixture.reason_due_at:
+        return
 
-    # Example: send_settlement(context, fixture, "half_time", ("first_half",)) settles ht_1x2 and ht_total
+    reason = fixture.reason_pending
+    fixture.reason_pending = None
+    fixture.reason_due_at = None
+
+    if not fixture.markets_open:
+        send_odds(context, fixture, betstop_reason=reason)
+
+
+def send_settlement_of(
+    context: SimulationContext, fixture: FixtureState, settlement_scope: str, markets: list[Market]
+) -> OutgoingRecord | None:
+    """Settle these markets live, and keep the settlement so it can be confirmed after the match."""
+    body = settlement_body(fixture, settlement_scope, markets)
+    fixture.live_settlements.append(copy.deepcopy(body))
+
+    # Example: settles over and under of total 1.5 after the second goal, scope "market_decided"
     return send(context, fixture, "liveodds", "bet_settlement", body)
 
 
+def send_settlement(context: SimulationContext, fixture: FixtureState, settlement_scope: str, scopes: tuple[str, ...]):
+    # Example: send_settlement(context, fixture, "half_time", ("first_half",)) settles ht_1x2 and ht_total
+    return send_settlement_of(context, fixture, settlement_scope, markets_in_scopes(fixture, scopes))
+
+
 def reopen_markets(context: SimulationContext, fixture: FixtureState) -> bool:
-    """Open the markets again with fresh prices, unless the feed cannot be trusted. Returns True if opened."""
-    if not fixture.scout_connected or fixture.feed_problem:
-        # Example: during a feed-health problem returns False and the markets stay stopped
+    """Open the markets again with every price, unless the scout is offline. Returns True if opened."""
+    if not fixture.scout_connected:
+        # Example: while the scout is offline returns False and the markets stay stopped
         return False
 
     fixture.markets_open = True
-    send_odds(context, fixture)
+    fixture.reopened_at = fixture.current_time
+    send_odds(context, fixture, full=True)
     return True
+
+
+def hand_over_to_live(context: SimulationContext, fixture: FixtureState) -> None:
+    """At kick-off the prematch producer hands every market over; the live producer prices from now on."""
+    send_odds(context, fixture, full=True, handing_over=True)
+    fixture.odds_producer = "live"
+    fixture.price_drift = 0.0
+    fixture.sent_markets = {}  # the live producer starts with the full set
+
+
+def score_for_market(fixture: FixtureState, market: Market) -> dict[str, int] | None:
+    """The score that counts for a market right now, or None if a goal now no longer counts for it."""
+    if market.scope == "regular_time":
+        # Example: total 1.5 in the second half returns the regular-time score, e.g. {"home": 1, "away": 1}
+        return regular_time_score(fixture)
+
+    if market.scope == "first_half" and fixture.stage == "first_half":
+        return first_half_score(fixture)
+
+    return None
+
+
+def settle_decided_markets(context: SimulationContext, fixture: FixtureState) -> None:
+    """Settle at once every market the score has already decided, e.g. over 1.5 after the second goal."""
+    decided = []
+
+    for market in offered_markets(fixture):
+        score = score_for_market(fixture, market)
+        if score is not None and decided_by_score(market, score["home"], score["away"]):
+            decided.append(market)
+
+    if len(decided) == 0:
+        return
+
+    for market in decided:
+        fixture.early_settled_keys.add(market_key(market))
+
+    send_settlement_of(context, fixture, "market_decided", decided)
+
+
+def forget_settlement(fixture: FixtureState, market: Market) -> None:
+    """Take a rolled-back market out of the settlements kept for confirmation."""
+    rolled_back_id = market_id(fixture.fixture_id, market)
+    kept_settlements = []
+
+    for body in fixture.live_settlements:
+        kept_markets = []
+
+        for settled in body["markets"]:
+            if settled["market_id"] != rolled_back_id:
+                kept_markets.append(settled)
+
+        body["markets"] = kept_markets
+        if len(kept_markets) > 0:
+            kept_settlements.append(body)
+
+    fixture.live_settlements = kept_settlements
+
+
+def roll_back_settlements(context: SimulationContext, fixture: FixtureState, tags: tuple[str, ...]) -> None:
+    """A goal was cancelled: markets it had decided are no longer decided, so their settlement is rolled
+    back. They are open again and settle later."""
+    undecided = []
+
+    for key in sorted(fixture.early_settled_keys):
+        market = find_market(fixture, key)
+        score = score_for_market(fixture, market)
+        if score is not None and not decided_by_score(market, score["home"], score["away"]):
+            undecided.append(market)
+
+    if len(undecided) == 0:
+        return
+
+    for market in undecided:
+        fixture.early_settled_keys.discard(market_key(market))
+        fixture.settled_market_keys.discard(market_key(market))
+        forget_settlement(fixture, market)
+
+    record = send(context, fixture, "liveodds", "bet_settlement_rollback", references_body(fixture, undecided))
+    add_tags(record, tags + ("settlement_rolled_back",))
+
+
+def confirm_results(context: SimulationContext, fixture: FixtureState) -> None:
+    """Minutes after the final whistle the official result confirms every live settlement; then the
+    odds side closes the match."""
+    move_seconds(fixture, random_delay(context, CONFIRM_DELAY_SECONDS))
+
+    for body in fixture.live_settlements:
+        send(context, fixture, "liveodds", "bet_settlement", confirmed_copy(body), producer="prematch")
+
+    fixture.odds_closed = True
+    send_odds(context, fixture, force=True, producer="prematch")
 
 
 def move_clock(fixture: FixtureState, minutes: int) -> None:
     """Let time pass without play, e.g. during a break."""
     fixture.current_time = fixture.current_time + timedelta(minutes=minutes)
+
+
+def move_seconds(fixture: FixtureState, seconds: int) -> None:
+    fixture.current_time = fixture.current_time + timedelta(seconds=seconds)
 
 
 # --- Pitch positions ---------------------------------------------------------------------------------
@@ -772,7 +1029,8 @@ def kick_off_side_of(fixture: FixtureState, period: int) -> str:
 
 
 def start_period(context: SimulationContext, fixture: FixtureState, period: int) -> None:
-    """Kick off a period: new stage, a fresh period score, open markets, a full update and the kick-off."""
+    """Kick off a period: new stage, a fresh period score, open markets, a full update and the kick-off,
+    then every price (at the first kick-off, after the prematch producer has handed over)."""
     stage = PERIODS[period][0]
     start_minute = PERIODS[period][1]
 
@@ -789,6 +1047,10 @@ def start_period(context: SimulationContext, fixture: FixtureState, period: int)
 
     send_incident(context, fixture, new_incident(fixture, "kick_off", kick_off_side_of(fixture, period)))
     flush_delta(context, fixture)
+
+    if fixture.odds_producer == "prematch":
+        hand_over_to_live(context, fixture)
+    send_odds(context, fixture, full=True)
 
 
 def update_clock(fixture: FixtureState, start_minute: int, length: int, second: int) -> None:
@@ -914,8 +1176,33 @@ def start_penalty(context: SimulationContext, fixture: FixtureState, pending: di
     return reopen_delay
 
 
+def start_late_goal(context: SimulationContext, fixture: FixtureState, pending: dict, second: int, side: str) -> int:
+    """The feed learns about a goal 15-30 seconds late: bets are still taken meanwhile, so they are
+    cancelled afterwards. Returns how many seconds play stops."""
+    delay = random_delay(context, LATE_GOAL_DELAY)
+    fixture.late_goal = {"happened_at": fixture.current_time, "clock_seconds": fixture.clock_seconds}
+    plan(pending, second + delay, "late_goal_stop", side)
+    plan(pending, second + delay + SCORE_CHANGE_DELAY, "late_goal", side)
+    plan(pending, second + delay + REOPEN_AFTER_GOAL, "reopen", side)
+    plan(pending, second + delay + LATE_BETS_CANCEL_DELAY, "cancel_late_bets", side)
+
+    # Example: a goal learned 20 seconds late stops new events for 110 seconds
+    return delay + LATE_BETS_CANCEL_DELAY
+
+
+def can_be_late(context: SimulationContext, fixture: FixtureState) -> bool:
+    """A goal can only be entered late while the scout and the live producer are both working."""
+    working = fixture.scout_connected and not fixture.producer_down
+
+    # Example: with --late-goal-rate 1 and everything working returns True
+    return working and context.rng.random() < context.settings.late_goal_rate
+
+
 def start_goal(context: SimulationContext, fixture: FixtureState, pending: dict, second: int, side: str) -> int:
     """Bets stop at once, the score follows a few seconds later; VAR sometimes reviews the goal."""
+    if can_be_late(context, fixture):
+        return start_late_goal(context, fixture, pending, second, side)
+
     send_bet_stop(context, fixture, "goal")
     send_dangerous_attack(context, fixture, side)
 
@@ -1094,6 +1381,7 @@ def carry_out_var_and_penalty(
         goal = send_var_decision(context, fixture, "overturned")
         if goal is not None:
             delete_incident(context, fixture, goal, ("goal_cancelled",))
+            roll_back_settlements(context, fixture, ("goal_cancelled",))
 
     elif action == "overturn_red_card":
         red_card = send_var_decision(context, fixture, "overturned")
@@ -1131,6 +1419,7 @@ def carry_out_var_and_penalty(
         if "position" in incident:
             incident["position"] = pitch_position(context.rng, "penalty_awarded", detail)  # from the spot
         send_incident(context, fixture, incident)
+        plan(pending, second + EARLY_SETTLEMENT_DELAY, "settle_decided", detail)
 
     elif action == "penalty_missed":
         incident = new_incident(fixture, "penalty_missed", detail)
@@ -1140,12 +1429,37 @@ def carry_out_var_and_penalty(
 
 def carry_out(context: SimulationContext, fixture: FixtureState, pending: dict, second: int, action: str, detail: str):
     """Carry out one planned action. Returns True when the markets were reopened."""
-    if action == "goal" or action == "goal_to_cancel":
+    if action == "goal" or action == "goal_to_cancel" or action == "late_goal":
         incident = score_goal(context, fixture, detail)
         fixture.hidden_details[incident["incident_id"]] = goal_details(context, fixture, detail)
-        send_incident(context, fixture, incident)
-        if action == "goal":
+        tags = ()
+
+        if action == "late_goal":
+            incident["match_clock"] = match_clock_text(fixture.late_goal["clock_seconds"])  # when it happened
+            tags = ("late_goal",)
+
+        send_incident(context, fixture, incident, tags)
+        plan(pending, second + EARLY_SETTLEMENT_DELAY, "settle_decided", detail)
+        if action != "goal_to_cancel":
             plan(pending, second + random_delay(context, PLAYER_UPDATE_DELAY), "add_player", incident["incident_id"])
+
+    elif action == "settle_decided":
+        settle_decided_markets(context, fixture)
+
+    elif action == "late_goal_stop":
+        record = send_bet_stop(context, fixture, "goal")
+        add_tags(record, ("late_goal",))
+        fixture.late_goal["stopped_at"] = fixture.current_time
+        send_dangerous_attack(context, fixture, detail)
+
+    elif action == "cancel_late_bets":
+        cancel_late_bets(context, fixture)
+
+    elif action == "correct_prices":
+        correct_prices(context, fixture, pending, second)
+
+    elif action == "widen_cancel":
+        widen_cancel(context, fixture)
 
     elif action == "add_player":
         add_player(context, fixture, detail)
@@ -1162,13 +1476,6 @@ def carry_out(context: SimulationContext, fixture: FixtureState, pending: dict, 
             incident["player_out"] = player_ref(players[0])
             incident["player_in"] = player_ref(players[1])
             send_incident(context, fixture, incident)
-
-    elif action == "feed_restored":
-        fixture.feed_problem = False
-        if fixture.scout_connected:
-            send_full(context, fixture, "recovery")
-        # Example: the feed is healthy again, so the markets reopen with fresh prices
-        return reopen_markets(context, fixture)
 
     elif action == "reopen":
         return reopen_markets(context, fixture)
@@ -1215,12 +1522,95 @@ def next_odds_delay(context: SimulationContext) -> int:
     return context.rng.randint(ODDS_INTERVAL_SECONDS[0], ODDS_INTERVAL_SECONDS[1])
 
 
-def start_feed_problem(context: SimulationContext, fixture: FixtureState, pending: dict, second: int) -> None:
-    """Bets stop because the feed cannot be trusted, not because of the match."""
-    fixture.feed_problem = True
-    record = send_bet_stop(context, fixture, "feed_health")
-    record.faults.append("feed_health")
-    plan(pending, second + random_delay(context, FEED_HEALTH_SECONDS), "feed_restored", "")
+def cancel_late_bets(context: SimulationContext, fixture: FixtureState) -> None:
+    """Bets taken between a goal and its late bet stop are cancelled on every market still offered."""
+    late_goal = fixture.late_goal
+    markets = offered_markets(fixture)
+
+    if late_goal is None or "stopped_at" not in late_goal or len(markets) == 0:
+        return
+
+    start = late_goal["happened_at"]
+    end = late_goal["stopped_at"]
+    body = bet_cancel_body(fixture, markets, "goal_entered_late", start, end)
+    add_tags(send(context, fixture, "liveodds", "bet_cancel", body), ("late_goal",))
+    fixture.late_goal = None
+
+
+def start_wrong_prices(context: SimulationContext, fixture: FixtureState, pending: dict, second: int) -> None:
+    """Incorrect odds: one market is priced wrongly (home and away swapped) for 30-90 seconds."""
+    if WRONG_MARKET_KEY not in market_keys_of(offered_markets(fixture)):
+        return
+
+    fixture.wrong_market_key = WRONG_MARKET_KEY
+    fixture.wrong_since = fixture.current_time
+    send_odds(context, fixture, tags=("incorrect_odds",))
+    plan(pending, second + fixture.incorrect_odds_seconds, "correct_prices", "")
+
+
+def correct_prices(context: SimulationContext, fixture: FixtureState, pending: dict, second: int) -> None:
+    """The mistake is found: correct prices, and the bets taken at the wrong prices are cancelled.
+    Sometimes the cancel is widened later to every bet on the market."""
+    fixture.wrong_market_key = None
+    send_odds(context, fixture, tags=("incorrect_odds",))
+
+    market = find_market(fixture, WRONG_MARKET_KEY)
+    start = fixture.wrong_since
+    end = fixture.current_time
+    fixture.cancel_window = (start, end)
+    body = bet_cancel_body(fixture, [market], "incorrect_odds", start, end)
+    add_tags(send(context, fixture, "liveodds", "bet_cancel", body), ("incorrect_odds",))
+
+    if context.rng.random() < CANCEL_WIDEN_CHANCE:
+        plan(pending, second + random_delay(context, CANCEL_WIDEN_DELAY), "widen_cancel", "")
+
+
+def widen_cancel(context: SimulationContext, fixture: FixtureState) -> None:
+    """The cancel is widened: the time-window cancel is rolled back and every bet on the market is
+    cancelled. The market is not offered again."""
+    market = find_market(fixture, WRONG_MARKET_KEY)
+    start = fixture.cancel_window[0]
+    end = fixture.cancel_window[1]
+    tags = ("cancel_widened",)
+
+    rollback = bet_cancel_rollback_body(fixture, [market], start, end)
+    add_tags(send(context, fixture, "liveodds", "bet_cancel_rollback", rollback), tags)
+    whole_match_cancel = bet_cancel_body(fixture, [market], "incorrect_odds", None, None)
+    add_tags(send(context, fixture, "liveodds", "bet_cancel", whole_match_cancel), tags)
+    fixture.cancelled_market_keys.add(WRONG_MARKET_KEY)
+    send_odds(context, fixture, tags=tags)
+
+
+def market_keys_of(markets: list[Market]) -> list[str]:
+    keys = []
+
+    for market in markets:
+        keys.append(market_key(market))
+
+    # Example: market_keys_of([Market("1x2", None, "regular_time")]) returns ["1x2"]
+    return keys
+
+
+def follow_producer(context: SimulationContext, fixture: FixtureState) -> None:
+    """Track the live producer's outage for this fixture; when it is back, send the recovery odds (the
+    full set). Markets may reopen once the snapshot_complete has arrived."""
+    if live_producer_is_down(context, fixture.current_time):
+        fixture.producer_down = True
+    elif fixture.producer_down:
+        fixture.producer_down = False
+        send_odds(context, fixture, full=True, tags=("producer_down",))
+
+
+def overlaps_producer_outage(context: SimulationContext, start: datetime, seconds: int) -> bool:
+    """True if a stretch of time from `start` touches the live producer's outage."""
+    if context.producer_down_from is None:
+        return False
+
+    end = start + timedelta(seconds=seconds)
+    recovered_at = context.producer_back_at + timedelta(seconds=SNAPSHOT_COMPLETE_DELAY)
+
+    # Example: an interruption from 20:00 to 24:00 with the outage at 22:00 returns True
+    return start <= recovered_at and end >= context.producer_down_from
 
 
 def disconnect_scout(context: SimulationContext, fixture: FixtureState) -> None:
@@ -1265,9 +1655,15 @@ def interrupt_play(context: SimulationContext, fixture: FixtureState, period: in
     return reopen_markets(context, fixture)
 
 
-def can_interrupt(fixture: FixtureState, second: int, play_stopped_until: int, last_event_second: int) -> bool:
-    """An interruption waits until nothing else is going on: open markets, a connected scout, open play."""
-    if not fixture.markets_open or not fixture.scout_connected or fixture.feed_problem:
+def can_interrupt(
+    context: SimulationContext, fixture: FixtureState, second: int, play_stopped_until: int, last_event_second: int
+) -> bool:
+    """An interruption waits until nothing else is going on: open markets, a connected scout, open play,
+    and no outage of the live producer during the interruption."""
+    if not fixture.markets_open or not fixture.scout_connected:
+        return False
+
+    if overlaps_producer_outage(context, fixture.current_time, fixture.interruption_seconds):
         return False
 
     # Example: in the middle of a goal's 60-second pause returns False
@@ -1303,6 +1699,8 @@ def play_period(context: SimulationContext, fixture: FixtureState, period: int) 
         fixture.seconds_left_in_period = total_seconds - second
         fixture.clock_seconds = start_minute * 60 + second
         reopened = False
+        follow_producer(context, fixture)
+        send_late_reason(context, fixture)
 
         if second % 60 == 0:
             update_clock(fixture, start_minute, length, second)
@@ -1321,8 +1719,8 @@ def play_period(context: SimulationContext, fixture: FixtureState, period: int) 
         if second == reconnect_second:
             reopened = reconnect_scout(context, fixture)
 
-        if period == fixture.feed_health_period and second == fixture.feed_health_second:
-            start_feed_problem(context, fixture, pending, second)
+        if period == fixture.incorrect_odds_period and second == fixture.incorrect_odds_second:
+            start_wrong_prices(context, fixture, pending, second)
 
         planned_actions = pending.pop(second, [])
 
@@ -1340,7 +1738,7 @@ def play_period(context: SimulationContext, fixture: FixtureState, period: int) 
             send_full(context, fixture, "recovery", ("recovery_update",))
 
         if interruption_pending and second >= fixture.interruption_second:
-            if can_interrupt(fixture, second, play_stopped_until, last_event_second):
+            if can_interrupt(context, fixture, second, play_stopped_until, last_event_second):
                 interruption_pending = False
                 if interrupt_play(context, fixture, period):
                     reopened = True
@@ -1389,8 +1787,10 @@ def abandon_match(context: SimulationContext, fixture: FixtureState) -> None:
     move_clock(fixture, ABANDON_WAIT_MINUTES)
     fixture.stage = "abandoned"
     send_full(context, fixture, "stage_change", ("abandoned",))
-    send_odds(context, fixture, ALL_SCOPES)
+    send_bet_stop(context, fixture, "match_interrupted", "deactivated")
+    send_odds(context, fixture, closing_scopes=ALL_SCOPES)
     send_settlement(context, fixture, "abandoned", ALL_SCOPES)
+    confirm_results(context, fixture)
     stop_feed(context, fixture, "abandoned")
 
 
@@ -1459,12 +1859,14 @@ def leading_side(fixture: FixtureState) -> str | None:
 
 
 def finish_match(context: SimulationContext, fixture: FixtureState, stage: str, settlement_scope: str, scopes) -> None:
-    """The final full update, the last prices with the markets closed, their settlement, and the feed stops."""
+    """The final full update, the last prices with the markets deactivated, their live settlement, the
+    confirmed settlements minutes later, and the feed stops."""
     fixture.stage = stage
     fixture.added_minutes = None
     send_full(context, fixture, "stage_change")
-    send_odds(context, fixture, scopes)
+    send_odds(context, fixture, closing_scopes=scopes)
     send_settlement(context, fixture, settlement_scope, scopes)
+    confirm_results(context, fixture)
     stop_feed(context, fixture, "ended")
 
 
@@ -1478,7 +1880,7 @@ def start_break(context: SimulationContext, fixture: FixtureState, stage: str) -
 def play_extra_time_and_penalties(context: SimulationContext, fixture: FixtureState) -> None:
     """A knockout match that is level after 90 minutes: extra time, then penalties if still level."""
     start_break(context, fixture, "awaiting_extra_time")
-    send_odds(context, fixture, ("regular_time",))
+    send_odds(context, fixture, closing_scopes=("regular_time",))
     send_settlement(context, fixture, "full_time", ("regular_time",))
     move_clock(fixture, EXTRA_TIME_BREAK_MINUTES)
 
@@ -1507,14 +1909,33 @@ def play_extra_time_and_penalties(context: SimulationContext, fixture: FixtureSt
 # --- A whole match -----------------------------------------------------------------------------------
 
 
-def send_pre_match_odds(context: SimulationContext, fixture: FixtureState, start: datetime, end: datetime) -> None:
-    """Pre-match prices every 2 minutes, from `start` until just before `end`."""
+def drift_prices(context: SimulationContext, fixture: FixtureState) -> None:
+    """Pre-match prices move a little as money comes in: the drift takes a small random step."""
+    drift = fixture.price_drift + context.rng.uniform(-PRE_MATCH_DRIFT_STEP, PRE_MATCH_DRIFT_STEP)
+    fixture.price_drift = max(-MAX_PRE_MATCH_DRIFT, min(MAX_PRE_MATCH_DRIFT, drift))
+
+
+def send_pre_match_odds(
+    context: SimulationContext, fixture: FixtureState, start: datetime, end: datetime, first_is_full: bool
+) -> None:
+    """Pre-match prices from the prematch producer every 2 minutes, from `start` until just before `end`.
+    Only the markets whose price moved are sent; the very first odds_change has them all."""
     offset_seconds = 0
 
     while start + timedelta(seconds=offset_seconds) < end:
         fixture.current_time = start + timedelta(seconds=offset_seconds)
-        send_odds(context, fixture)
+        is_first = first_is_full and offset_seconds == 0
+
+        if not is_first:
+            drift_prices(context, fixture)
+
+        send_odds(context, fixture, full=is_first)
         offset_seconds = offset_seconds + PRE_MATCH_ODDS_EVERY_SECONDS
+
+
+def send_fixture_change(context: SimulationContext, fixture: FixtureState, change_type: str, start_time) -> None:
+    body = fixture_change_body(change_type, start_time)
+    send(context, fixture, "liveodds", "fixture_change", body, producer="prematch")
 
 
 def simulate_fixture(context: SimulationContext, fixture: FixtureState) -> list[OutgoingRecord]:
@@ -1523,15 +1944,17 @@ def simulate_fixture(context: SimulationContext, fixture: FixtureState) -> list[
     fixture.current_time = pre_match_start
     send_full(context, fixture, "pre_match")
     send(context, fixture, "livegame", "lineup", lineup_body(fixture))
-    send_pre_match_odds(context, fixture, pre_match_start, fixture.scheduled_start)
+    send_fixture_change(context, fixture, "new", fixture.scheduled_start)
+    send_pre_match_odds(context, fixture, pre_match_start, fixture.scheduled_start, True)
 
     if fixture.kick_off_delay_seconds > 0:
-        # Kick-off is late: the stage says so, and pre-match prices go on until the match starts.
+        # Kick-off is late: the stage and the fixture's start time say so, and pre-match prices go on.
         fixture.current_time = fixture.scheduled_start
         fixture.stage = "delayed"
         send_full(context, fixture, "stage_change")
         actual_kick_off = fixture.scheduled_start + timedelta(seconds=fixture.kick_off_delay_seconds)
-        send_pre_match_odds(context, fixture, fixture.scheduled_start + timedelta(seconds=1), actual_kick_off)
+        send_fixture_change(context, fixture, "start_time", actual_kick_off)
+        send_pre_match_odds(context, fixture, fixture.scheduled_start + timedelta(seconds=1), actual_kick_off, False)
         fixture.current_time = actual_kick_off
     else:
         fixture.current_time = fixture.scheduled_start
@@ -1540,7 +1963,7 @@ def simulate_fixture(context: SimulationContext, fixture: FixtureState) -> list[
     play_period(context, fixture, 1)
 
     start_break(context, fixture, "half_time")
-    send_odds(context, fixture, ("first_half",))
+    send_odds(context, fixture, closing_scopes=("first_half",))
     send_settlement(context, fixture, "half_time", ("first_half",))
     move_clock(fixture, HALF_TIME_BREAK_MINUTES - 1)
     send_odds(context, fixture)
@@ -1585,6 +2008,89 @@ def match_list_record(context: SimulationContext, fixtures: list[FixtureState], 
     return OutgoingRecord(topic=context.livegame_topic, key=MATCH_LIST_KEY, payload=payload)
 
 
+def draw_producer_outage(context: SimulationContext, start_time: datetime) -> None:
+    """Maybe the live producer goes down once, 20-35 minutes after the scheduled kick-off, for 40-90 s.
+    Every match is then in its first half (a late kick-off is at most 15 minutes late)."""
+    if context.rng.random() >= context.settings.producer_down_rate:
+        return
+
+    kick_off = start_time + timedelta(minutes=PRE_MATCH_MINUTES)
+    minutes_after = context.rng.randint(PRODUCER_DOWN_START_MINUTES[0], PRODUCER_DOWN_START_MINUTES[1])
+    seconds_down = random_delay(context, PRODUCER_DOWN_SECONDS)
+    context.producer_down_from = kick_off + timedelta(minutes=minutes_after)
+    context.producer_back_at = context.producer_down_from + timedelta(seconds=seconds_down)
+
+
+def producer_record(
+    context: SimulationContext, producer: str, message_type: str, body: dict, moment: datetime, sequence: int
+) -> OutgoingRecord:
+    """A message about a producer, not a fixture: no fixture_id, Kafka key "producer-<name>"."""
+    payload = {
+        "event_id": new_event_id(context.rng),
+        "event_type": "liveodds",
+        "message_type": message_type,
+        "schema_version": SCHEMA_VERSION,
+        "provider_event_time": time_text(moment),
+        "producer_sequence": sequence,
+        "producer": producer,
+    }
+
+    for field_name in body:
+        payload[field_name] = body[field_name]
+
+    # Example: an alive record with key "producer-live" and payload {"message_type": "alive", "subscribed": True}
+    return OutgoingRecord(topic=context.liveodds_topic, key=PRODUCER_KEY_PREFIX + producer, payload=payload)
+
+
+def producer_messages(
+    context: SimulationContext, producer: str, start_time: datetime, end_time: datetime
+) -> list[tuple[datetime, str, dict]]:
+    """What one producer sends about itself, in time order: alive every 10 seconds. During the live
+    producer's outage nothing; when it is back an alive with subscribed false, and once its recovery odds
+    are out a snapshot_complete."""
+    messages = []
+    moment = start_time - timedelta(seconds=ALIVE_EVERY_SECONDS)
+    is_down_producer = producer == "live" and context.producer_down_from is not None
+
+    while moment <= end_time:
+        in_outage = is_down_producer and context.producer_down_from <= moment <= context.producer_back_at
+        if not in_outage:
+            messages.append((moment, "alive", {"subscribed": True}))
+        moment = moment + timedelta(seconds=ALIVE_EVERY_SECONDS)
+
+    if is_down_producer:
+        complete_at = context.producer_back_at + timedelta(seconds=SNAPSHOT_COMPLETE_DELAY)
+        messages.append((context.producer_back_at, "alive", {"subscribed": False}))
+        messages.append((complete_at, "snapshot_complete", {"recovery_id": RECOVERY_ID}))
+        messages.sort(key=message_moment)
+
+    # Example: [(15:00:00, "alive", {"subscribed": True}), (15:00:10, "alive", {"subscribed": True}), ...]
+    return messages
+
+
+def message_moment(message: tuple[datetime, str, dict]) -> datetime:
+    return message[0]
+
+
+def producer_records(context: SimulationContext, start_time: datetime, end_time: datetime) -> list[OutgoingRecord]:
+    """The alive and snapshot_complete records of both producers, numbered per producer."""
+    records = []
+
+    for producer in PRODUCER_NAMES:
+        sequence = 0
+
+        for moment, message_type, body in producer_messages(context, producer, start_time, end_time):
+            sequence = sequence + 1
+            record = producer_record(context, producer, message_type, body, moment, sequence)
+            is_outage_message = message_type == "snapshot_complete" or body.get("subscribed") is False
+            if is_outage_message:
+                record.faults.append("producer_down")
+            records.append(record)
+
+    # Example: a 2-hour run gives about 1,500 records (720 per producer, every 10 seconds)
+    return records
+
+
 def record_sort_key(record: OutgoingRecord) -> tuple[str, str, int]:
     """Sort by event time; messages of the same millisecond by Kafka key, then by sequence."""
     payload = record.payload
@@ -1614,12 +2120,19 @@ def simulate_matches(
         rng=rng, settings=settings, livegame_topic=livegame_topic, liveodds_topic=liveodds_topic
     )
     fixtures = create_fixtures(fixture_count, start_time, rng, settings, fixture_prefix)
+    draw_producer_outage(context, start_time)
     all_records = [match_list_record(context, fixtures, start_time)]
+    end_time = start_time
 
     for fixture in fixtures:
         fixture_records = simulate_fixture(context, fixture)
         for record in fixture_records:
             all_records.append(record)
+        if fixture.last_event_time > end_time:
+            end_time = fixture.last_event_time
+
+    for record in producer_records(context, start_time, end_time):
+        all_records.append(record)
 
     all_records.sort(key=record_sort_key)
 

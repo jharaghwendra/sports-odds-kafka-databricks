@@ -11,14 +11,19 @@ import pytest
 
 from producer import simulator
 from producer.faults import (
+    BET_CANCEL_INVALID_FAULTS,
     BET_SETTLEMENT_INVALID_FAULTS,
     BET_STOP_INVALID_FAULTS,
     COMMON_INVALID_FAULTS,
+    FIXTURE_CHANGE_INVALID_FAULTS,
     LINEUP_INVALID_FAULTS,
+    LIVEODDS_INVALID_FAULTS,
     MATCH_LIST_INVALID_FAULTS,
     MATCH_STOP_INVALID_FAULTS,
     MATCH_UPDATE_INVALID_FAULTS,
     ODDS_CHANGE_INVALID_FAULTS,
+    PRODUCER_MESSAGE_TYPES,
+    ROLLBACK_INVALID_FAULTS,
     make_invalid,
 )
 from producer.simulator import SimulationSettings
@@ -30,13 +35,15 @@ EVERY_SCENARIO = SimulationSettings(
     goal_cancel_rate=0.3,
     card_delete_rate=0.3,
     recovery_rate=0.5,
-    feed_health_rate=0.5,
     scout_disconnect_rate=1.0,
     abandon_rate=0.25,
     interruption_rate=0.5,
     delay_rate=0.5,
+    producer_down_rate=1.0,
+    incorrect_odds_rate=1.0,
+    late_goal_rate=0.2,
 )
-RECORDS = make_records(fixture_count=4, seed=101, settings=EVERY_SCENARIO)  # a seed that has every scenario
+RECORDS = make_records(fixture_count=4, seed=116, settings=EVERY_SCENARIO)  # a seed that has every scenario
 PENALTIES_MATCH = play_one_match(SimulationSettings(knockout_rate=1.0), seed=7, home_goal_rate=0.0, away_goal_rate=0.0)
 
 
@@ -51,21 +58,28 @@ def schema_errors(payload: dict) -> list[str]:
 
 def build_invalid_cases() -> list[tuple[str, str]]:
     """Every (message_type, fault) combination the producer can inject."""
-    message_types = (
-        "match_list",
-        "lineup",
-        "full",
-        "delta",
-        "delta_update",
-        "match_stop",
+    livegame_types = ("match_list", "lineup", "full", "delta", "delta_update", "match_stop")
+    liveodds_types = (
         "odds_change",
         "bet_stop",
         "bet_settlement",
+        "bet_settlement_rollback",
+        "bet_cancel",
+        "bet_cancel_rollback",
+        "fixture_change",
+        "alive",
+        "snapshot_complete",
     )
     cases = []
 
-    for message_type in message_types:
+    for message_type in livegame_types + liveodds_types:
         for fault in COMMON_INVALID_FAULTS:
+            if fault == "missing_fixture_id" and message_type in PRODUCER_MESSAGE_TYPES:
+                continue  # these messages have no fixture_id
+            cases.append((message_type, fault))
+
+    for message_type in liveodds_types:
+        for fault in LIVEODDS_INVALID_FAULTS:
             cases.append((message_type, fault))
 
     for fault in MATCH_UPDATE_INVALID_FAULTS:
@@ -84,6 +98,13 @@ def build_invalid_cases() -> list[tuple[str, str]]:
         cases.append(("bet_stop", fault))
     for fault in BET_SETTLEMENT_INVALID_FAULTS:
         cases.append(("bet_settlement", fault))
+    for fault in BET_CANCEL_INVALID_FAULTS:
+        cases.append(("bet_cancel", fault))
+    for fault in ROLLBACK_INVALID_FAULTS:
+        cases.append(("bet_settlement_rollback", fault))
+        cases.append(("bet_cancel_rollback", fault))
+    for fault in FIXTURE_CHANGE_INVALID_FAULTS:
+        cases.append(("fixture_change", fault))
 
     return cases
 
@@ -120,11 +141,47 @@ def test_generated_messages_cover_every_stage_change_and_scenario():
         "goal_cancelled",
         "card_deleted",
         "recovery_update",
-        "feed_health",
         "scout_disconnected",
         "sent_after_reconnect",
         "abandoned",
+        "producer_down",
+        "incorrect_odds",
+        "cancel_widened",
+        "late_goal",
+        "settlement_rolled_back",
     }
+
+
+def test_generated_messages_cover_every_odds_message_and_market_status():
+    message_types = set()
+    market_statuses = set()
+    certainties = set()
+    settlement_scopes = set()
+    void_reasons = set()
+
+    for record in RECORDS + PENALTIES_MATCH:
+        payload = record.payload
+        if payload["event_type"] != "liveodds":
+            continue
+        message_types.add(payload["message_type"])
+        if payload["message_type"] == "odds_change":
+            for market in payload["markets"]:
+                market_statuses.add(market["market_status"])
+        if payload["message_type"] == "bet_settlement":
+            certainties.add(payload["certainty"])
+            settlement_scopes.add(payload["settlement_scope"])
+            for market in payload["markets"]:
+                if "void_reason" in market:
+                    void_reasons.add(market["void_reason"])
+        if payload["message_type"] == "bet_cancel":
+            void_reasons.add(payload["void_reason"])
+
+    schema = VALIDATORS["liveodds"].schema["$defs"]
+    assert message_types == set(schema["envelope"]["properties"]["message_type"]["enum"])
+    assert market_statuses == set(schema["offered_market"]["properties"]["market_status"]["enum"])
+    assert certainties == {"live", "confirmed"}
+    assert settlement_scopes == set(schema["bet_settlement"]["properties"]["settlement_scope"]["enum"])
+    assert void_reasons == {"draw", "event_abandoned", "incorrect_odds", "goal_entered_late"}
 
 
 def test_generated_messages_cover_every_incident_type(monkeypatch):

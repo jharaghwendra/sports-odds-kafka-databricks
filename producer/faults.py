@@ -24,8 +24,11 @@ from random import Random
 from producer.records import OutgoingRecord
 
 # Invalid faults per message type: the common ones fit every message, the others only their own type.
-# missing_fixture_id on a match_list removes the fixture_id of its first listed match.
+# missing_fixture_id on a match_list removes the fixture_id of its first listed match; alive and
+# snapshot_complete have no fixture_id, so it does not fit them. unknown_producer fits every odds message.
 COMMON_INVALID_FAULTS = ("missing_fixture_id", "wrong_schema_version", "invalid_json")
+PRODUCER_MESSAGE_TYPES = ("alive", "snapshot_complete")
+LIVEODDS_INVALID_FAULTS = ("unknown_producer",)
 MATCH_UPDATE_INVALID_FAULTS = ("negative_clock", "unknown_stage")
 LINEUP_INVALID_FAULTS = ("unknown_position",)
 MATCH_LIST_INVALID_FAULTS = ("unknown_coverage_level",)
@@ -33,6 +36,9 @@ MATCH_STOP_INVALID_FAULTS = ("unknown_stop_reason",)
 ODDS_CHANGE_INVALID_FAULTS = ("non_positive_price",)
 BET_STOP_INVALID_FAULTS = ("unknown_bet_stop_reason",)
 BET_SETTLEMENT_INVALID_FAULTS = ("unknown_settlement_result",)
+BET_CANCEL_INVALID_FAULTS = ("unknown_void_reason",)
+ROLLBACK_INVALID_FAULTS = ("no_markets",)
+FIXTURE_CHANGE_INVALID_FAULTS = ("unknown_change_type",)
 
 REORDER_DISTANCE = 4  # a reordered record swaps with one up to 4 positions away
 
@@ -77,10 +83,27 @@ def apply_faults(
     return records, summary
 
 
+def first_priced_market(payload: dict) -> dict | None:
+    """The first market of an odds_change that carries outcomes (active or suspended), if any."""
+    for market in payload["markets"]:
+        if "outcomes" in market:
+            # Example: {"market_id": "fx-...-1x2", "market_status": "active", "outcomes": [...]}
+            return market
+    return None
+
+
 def invalid_faults_for(payload: dict) -> list[str]:
     """The invalid faults that fit a message."""
-    possible_faults = list(COMMON_INVALID_FAULTS)
     message_type = payload["message_type"]
+    possible_faults = []
+
+    for fault_name in COMMON_INVALID_FAULTS:
+        if fault_name == "missing_fixture_id" and message_type in PRODUCER_MESSAGE_TYPES:
+            continue
+        possible_faults.append(fault_name)
+
+    if payload["event_type"] == "liveodds":
+        possible_faults.extend(LIVEODDS_INVALID_FAULTS)
 
     if message_type == "lineup":
         possible_faults.extend(LINEUP_INVALID_FAULTS)
@@ -91,11 +114,18 @@ def invalid_faults_for(payload: dict) -> list[str]:
     elif message_type == "match_update":
         possible_faults.extend(MATCH_UPDATE_INVALID_FAULTS)
     elif message_type == "odds_change":
-        possible_faults.extend(ODDS_CHANGE_INVALID_FAULTS)
+        if first_priced_market(payload) is not None:
+            possible_faults.extend(ODDS_CHANGE_INVALID_FAULTS)
     elif message_type == "bet_stop":
         possible_faults.extend(BET_STOP_INVALID_FAULTS)
-    else:
+    elif message_type == "bet_settlement":
         possible_faults.extend(BET_SETTLEMENT_INVALID_FAULTS)
+    elif message_type == "bet_cancel":
+        possible_faults.extend(BET_CANCEL_INVALID_FAULTS)
+    elif message_type == "bet_settlement_rollback" or message_type == "bet_cancel_rollback":
+        possible_faults.extend(ROLLBACK_INVALID_FAULTS)
+    elif message_type == "fixture_change":
+        possible_faults.extend(FIXTURE_CHANGE_INVALID_FAULTS)
 
     # Example: for a bet_stop: ["missing_fixture_id", "wrong_schema_version", "invalid_json", "unknown_bet_stop_reason"]
     return possible_faults
@@ -127,12 +157,20 @@ def make_invalid(record: OutgoingRecord, rng: Random) -> str:
         payload["fixtures"][0]["coverage_level"] = "premium"
     elif fault_name == "unknown_stop_reason":
         payload["stop_reason"] = "unknown"
+    elif fault_name == "unknown_producer":
+        payload["producer"] = "unknown"
     elif fault_name == "non_positive_price":
-        payload["markets"][0]["outcomes"][0]["price"] = 0.0
+        first_priced_market(payload)["outcomes"][0]["price"] = 0.0
     elif fault_name == "unknown_bet_stop_reason":
         payload["reason"] = "unknown"
     elif fault_name == "unknown_settlement_result":
         payload["markets"][0]["outcomes"][0]["result"] = "unknown"
+    elif fault_name == "unknown_void_reason":
+        payload["void_reason"] = "unknown"
+    elif fault_name == "no_markets":
+        payload["markets"] = []
+    elif fault_name == "unknown_change_type":
+        payload["change_type"] = "unknown"
 
     record.faults.append(fault_name)
 

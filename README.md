@@ -104,13 +104,13 @@ Every option, with examples, is documented in the **[producer CLI reference](pro
 
 - **Full football matches, second by second** (contract 2.0, DD-21 and DD-25), shaped like a live match-data feed: a match list, then per match a pre-match full update, a match clock every minute with stoppage time, and random goals, yellow and red cards and corners at realistic rates, and a match stop at the end. Each stage change (half time, second half, full time) sends a full update; everything in between is a delta (what happened in one second), and every update carries a header with stage, clock, bet status, scout connection and coverage.
 - **Cup matches** that are level after 90 minutes go to extra time and, if still level, to a penalty shootout.
-- **Live odds** for 10 markets (1x2, double chance, draw no bet, totals 1.5/2.5/3.5, both teams to score, half-time 1x2 and total, to qualify), priced with a Poisson goal model and a 5% margin. A goal or red card sends a **bet stop**, and the markets reopen a minute later. Half-time and full-time **settlements** follow the real score.
+- **Live odds** for 10 markets (1x2, double chance, draw no bet, totals 1.5/2.5/3.5, both teams to score, half-time 1x2 and total, to qualify), priced with a Poisson goal model and a 5% margin, shaped like a live odds feed: a **pre-match and a live producer** with a handover at kick-off, `odds_change` with only the markets that changed and the match status (score, clock, cards, corners), **bet stops** whose reason often follows later, market statuses from active to deactivated and settled, early settlement of decided markets, **live and confirmed settlements** with void factors, settlement rollbacks after VAR, **bet cancels** with a time window, fixture changes, and an `alive` heartbeat every 10 s per producer.
 - **Incidents with IDs, corrections and deletions:** every goal, card, corner, penalty, shootout kick, kick-off, substitution and VAR review has a stable `incident_id`, its match clock and its entry time; the player (and a goal's type and assist) is added later as a correction, and whatever VAR overturns or a card entered by mistake is deleted. Every full update lists all live incidents, in pages of 200.
 - **Players and match details:** fixed squads per team sent as a `lineup` (a stable player dimension), substitutions, second yellow cards, penalties awarded and missed, VAR reviews with their decision (only in matches with VAR), added time announced, interruptions with a reason, late kick-offs, and weather, pitch, attendance and kick-off team.
 - **Two coverage levels:** half of the matches have deep coverage: attacks, dangerous attacks, shots (on and off target, blocked, woodwork), free kicks, goal kicks, throw-ins, offsides and injuries as incidents, with a pitch position for shots, and possession every minute; the others leave those stats out, so the lakehouse must keep "not covered" apart from 0. The header also says where a match is followed from (venue or TV), its expected latency and whether its coverage is confirmed.
-- **Scenarios:** dangerous attacks that stop bets without a goal, feed-health bet stops, a scout that goes offline (its updates arrive late, then a full update), recovery updates, abandoned matches (every open market void).
+- **Scenarios:** dangerous attacks that stop bets without a goal, a scout that goes offline (its updates arrive late, then a full update), recovery updates, abandoned matches (every open market void), an odds producer outage (no heartbeat, then a full recovery and `snapshot_complete`), wrong prices whose bets are cancelled (sometimes widened to the whole market), and goals the feed learns about late.
 - **Live-feed pacing:** `--speed 1` sends in real time, `--speed 10` ten times faster, `0` everything at once.
-- **Ordering guarantees:** the Kafka key is `fixture_id`, and `producer_sequence` increases by one for every message of a fixture, across both topics.
+- **Ordering guarantees:** the Kafka key is `fixture_id` (or the producer for `alive` and `snapshot_complete`), and `producer_sequence` increases by one for every message of a fixture, across both topics.
 - **Reliable delivery:** `acks=all`, idempotent producer, murmur2 partitioning (compatible with the Java client), and a delivery confirmation checked for every message.
 - **Reproducible runs:** the same `--seed` and `--start-time` produce identical events, including event IDs.
 
@@ -118,7 +118,7 @@ Every option, with examples, is documented in the **[producer CLI reference](pro
 
 | Option | Fault | What the pipeline must do |
 |---|---|---|
-| `--invalid-rate` | missing `fixture_id`, wrong `schema_version`, truncated JSON, negative clock, unknown stage, unknown player position, unknown coverage level, unknown stop reason, non-positive price, unknown bet-stop reason, unknown settlement result | Quarantine with a reason |
+| `--invalid-rate` | missing `fixture_id`, wrong `schema_version`, truncated JSON, negative clock, unknown stage, unknown player position, unknown coverage level, unknown stop reason, unknown odds producer, non-positive price, unknown bet-stop reason, unknown settlement result, unknown void reason, a rollback without markets, unknown fixture change type | Quarantine with a reason |
 | `--duplicates` | exact re-send (same `event_id`) | Deduplicate |
 | `--late-rate` | event held back 15 minutes of event time (beyond the 10-minute lateness threshold) | Keep it, count it as late, never regress current state |
 | `--out-of-order` | event swapped with a nearby event | Keep current state at the highest sequence |
@@ -135,8 +135,8 @@ python -m ruff check .      # lint
 | Suite | Covers |
 |---|---|
 | `tests/contract/test_event_contracts.py` | Every generated message, with every scenario switched on, validates against the contract 2.0 schemas; every injected invalid record is rejected |
-| `tests/contract/test_v2_contracts.py` | Contract 2.0: every example in `schemas/examples/v2/` passes, 85 broken copies fail |
-| `tests/unit/test_simulator.py` | Match flow and stages, clock per minute, odds every 5–15 s, bet stop before every goal, prices and margin, settlements against the score, extra time and penalties, match list and match stop, header and bet status, late kick-off, paged full updates, incidents (every full update equals the replay of the deltas before it), corrections and deletions, scout disconnect, scenarios, ordering, reproducibility |
+| `tests/contract/test_v2_contracts.py` | Contract 2.0: every example in `schemas/examples/v2/` (43) passes, 120 broken copies fail |
+| `tests/unit/test_simulator.py` | Match flow and stages, clock per minute, odds every 5–15 s with only changed markets, the producer handover, pre-match drift, `match_status` against the live-game feed, bet stop before every goal and reasons sent later, prices and margin, live, early and confirmed settlements against the score, rollbacks, `alive` every 10 s, producer outage and recovery, wrong prices and late goals with their cancels, extra time and penalties, match list and match stop, header and bet status, late kick-off, paged full updates, incidents (every full update equals the replay of the deltas before it), corrections and deletions, scout disconnect, scenarios, ordering, reproducibility |
 | `tests/unit/test_match_details.py` | Lineups and players (every player joins the lineup), substitutions, goal type and assist, VAR reviews and decisions, penalties, second yellows, shootout kicks, added time, interruptions, match context, kick-offs, VAR availability, coverage header, deep events with pitch positions and their stats vs basic coverage |
 | `tests/unit/test_players.py` | Squads (stable per team), players on the pitch, substitutions, send-offs, shootout takers |
 | `tests/unit/test_markets.py` | Settlement rules per market, the Poisson score table, prices and margin |
@@ -309,7 +309,9 @@ databricks bundle generate dashboard --resource sports_odds_dashboard --force -t
   - [x] 8b-4: live-game topic shaped like a live match-data feed: match list, full / delta / correction updates
     with a header, match stop, deep-coverage open-play events with pitch positions, late kick-offs, VAR
     availability
-  - [ ] 8b-3: odds topic shaped like a live odds feed
+  - [x] 8b-3: odds topic shaped like a live odds feed: pre-match and live producers with a handover,
+    changed-only odds with match status, live and confirmed settlements, rollbacks, bet cancels, fixture changes,
+    `alive` and recovery after a producer outage
   - [ ] 8c-0: spike on serverless: `AvailableNow`, Volume checkpoint, Kafka SASL, `foreachBatch` + `MERGE`
   - [ ] 8c: Bronze and Silver as Structured Streaming jobs; deltas merged into complete match states
   - [ ] 8d: Gold for BI and the trading desk: match incidents, market availability, settlement results

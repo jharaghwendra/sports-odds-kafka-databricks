@@ -1,0 +1,126 @@
+{
+  "event_id": "8cb3433f-fb81-46c1-bfcc-811dcfec8fca",
+  "event_type": "liveodds",
+  "message_type": "odds_change",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0005",
+  "provider_event_time": "2026-12-29T16:29:36.002Z",
+  "producer_sequence": 545,
+  "producer": "live",
+  "match_status": {
+    "event_status": "live",
+    "stage": "second_half",
+    "reporting": true,
+    "score": {"home": 0, "away": 0},
+    "period_scores": [
+      {"period": 1, "period_type": "regular_period", "home": 0, "away": 0},
+      {"period": 2, "period_type": "regular_period", "home": 0, "away": 0}
+    ],
+    "clock": {"match_time": "72:56", "remaining_time_in_period": "17:04"},
+    "statistics": {
+      "yellow_cards": {"home": 2, "away": 0},
+      "red_cards": {"home": 0, "away": 0},
+      "yellow_red_cards": {"home": 0, "away": 0},
+      "corners": {"home": 3, "away": 5}
+    }
+  },
+  "markets": [
+    {
+      "market_id": "fx-20261229T145000-0005-1x2",
+      "market_type": "1x2",
+      "specifiers": {},
+      "market_status": "cancelled"
+    },
+    {
+      "market_id": "fx-20261229T145000-0005-total-1.5",
+      "market_type": "total",
+      "specifiers": {"total": "1.5"},
+      "market_status": "active",
+      "is_main_line": true,
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0005-total-1.5-over",
+          "outcome": "over",
+          "price": 5.16,
+          "probability": 0.1844,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0005-total-1.5-under",
+          "outcome": "under",
+          "price": 1.17,
+          "probability": 0.8156,
+          "active": true
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0005-total-2.5",
+      "market_type": "total",
+      "specifiers": {"total": "2.5"},
+      "market_status": "active",
+      "is_main_line": false,
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0005-total-2.5-over",
+          "outcome": "over",
+          "price": 21.28,
+          "probability": 0.0447,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0005-total-2.5-under",
+          "outcome": "under",
+          "price": 1.01,
+          "probability": 0.9553,
+          "active": true
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0005-total-3.5",
+      "market_type": "total",
+      "specifiers": {"total": "3.5"},
+      "market_status": "active",
+      "is_main_line": false,
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0005-total-3.5-over",
+          "outcome": "over",
+          "price": 113.72,
+          "probability": 0.0084,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0005-total-3.5-under",
+          "outcome": "under",
+          "price": 1.01,
+          "probability": 0.9916,
+          "active": true
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0005-both_teams_score",
+      "market_type": "both_teams_score",
+      "specifiers": {},
+      "market_status": "active",
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0005-both_teams_score-yes",
+          "outcome": "yes",
+          "price": 9.54,
+          "probability": 0.0999,
+          "active": true
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0005-both_teams_score-no",
+          "outcome": "no",
+          "price": 1.06,
+          "probability": 0.9001,
+          "active": true
+        }
+      ]
+    }
+  ]
+}

@@ -34,10 +34,14 @@ SCENARIO_NAMES = (
     "goal_cancelled",
     "card_deleted",
     "recovery_update",
-    "feed_health",
     "scout_disconnected",
     "sent_after_reconnect",
     "abandoned",
+    "producer_down",
+    "incorrect_odds",
+    "cancel_widened",
+    "late_goal",
+    "settlement_rolled_back",
 )
 
 
@@ -101,20 +105,34 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--recovery-rate", type=float, default=0.0, metavar="RATE", help="share of matches with a recovery full update"
     )
     parser.add_argument(
-        "--feed-health-rate",
-        type=float,
-        default=0.0,
-        metavar="RATE",
-        help="share of matches with a feed-health bet stop (bets stop for a feed problem, not the match)",
-    )
-    parser.add_argument(
         "--scout-disconnect-rate",
         type=float,
         default=0.0,
         metavar="RATE",
-        help="share of matches whose scout goes offline for 2-5 minutes; held changes arrive late",
+        help="share of matches whose scout goes offline for 2-5 minutes; held updates arrive late",
     )
     parser.add_argument("--abandon-rate", type=float, default=0.0, metavar="RATE", help="share of matches abandoned")
+    parser.add_argument(
+        "--producer-down-rate",
+        type=float,
+        default=0.0,
+        metavar="RATE",
+        help="chance that the live odds producer goes down once for 40-90 s (no alive, then a recovery)",
+    )
+    parser.add_argument(
+        "--incorrect-odds-rate",
+        type=float,
+        default=0.0,
+        metavar="RATE",
+        help="share of matches with wrong prices for 30-90 s; the bets taken meanwhile are cancelled",
+    )
+    parser.add_argument(
+        "--late-goal-rate",
+        type=float,
+        default=0.0,
+        metavar="RATE",
+        help="share of goals the feed learns about 15-30 s late; the bets taken meanwhile are cancelled",
+    )
     parser.add_argument("--duplicates", type=float, default=0.0, metavar="RATE", help="share of records sent twice")
     parser.add_argument("--out-of-order", type=float, default=0.0, metavar="RATE", help="share of records swapped")
     parser.add_argument("--invalid-rate", type=float, default=0.0, metavar="RATE", help="share of records broken")
@@ -150,9 +168,11 @@ def validate_args(args: argparse.Namespace) -> None:
         "--goal-cancel-rate": args.goal_cancel_rate,
         "--card-delete-rate": args.card_delete_rate,
         "--recovery-rate": args.recovery_rate,
-        "--feed-health-rate": args.feed_health_rate,
         "--scout-disconnect-rate": args.scout_disconnect_rate,
         "--abandon-rate": args.abandon_rate,
+        "--producer-down-rate": args.producer_down_rate,
+        "--incorrect-odds-rate": args.incorrect_odds_rate,
+        "--late-goal-rate": args.late_goal_rate,
         "--duplicates": args.duplicates,
         "--out-of-order": args.out_of_order,
         "--invalid-rate": args.invalid_rate,
@@ -363,9 +383,11 @@ def main(argv: list[str] | None = None) -> int:
         goal_cancel_rate=args.goal_cancel_rate,
         card_delete_rate=args.card_delete_rate,
         recovery_rate=args.recovery_rate,
-        feed_health_rate=args.feed_health_rate,
         scout_disconnect_rate=args.scout_disconnect_rate,
         abandon_rate=args.abandon_rate,
+        producer_down_rate=args.producer_down_rate,
+        incorrect_odds_rate=args.incorrect_odds_rate,
+        late_goal_rate=args.late_goal_rate,
     )
     rng = random.Random(args.seed)
     records = simulate_matches(

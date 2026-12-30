@@ -42,10 +42,28 @@ EXAMPLE_FILES = [
     "match_update_delta_update_player.json",
     "match_update_delta_update_deleted_goal.json",
     "match_stop.json",
-    "odds_change.json",
+    "odds_change_prematch.json",
+    "odds_change_handed_over.json",
+    "odds_change_live.json",
+    "odds_change_betstop_reason.json",
+    "odds_change_betting_status.json",
+    "odds_change_cancelled_market.json",
+    "odds_change_closed.json",
     "bet_stop.json",
+    "bet_stop_deactivated.json",
     "bet_settlement.json",
+    "bet_settlement_market_decided.json",
+    "bet_settlement_confirmed.json",
     "bet_settlement_penalties.json",
+    "bet_settlement_abandoned.json",
+    "bet_settlement_rollback.json",
+    "bet_cancel_incorrect_odds.json",
+    "bet_cancel_late_goal.json",
+    "bet_cancel_whole_match.json",
+    "bet_cancel_rollback.json",
+    "fixture_change.json",
+    "alive.json",
+    "snapshot_complete.json",
 ]
 
 A_CORNER = {
@@ -396,32 +414,112 @@ def lineup_player_without_starter_flag(message: dict) -> None:
 
 
 # Odds.
+def priced_market(message: dict, market_types: tuple[str, ...]) -> dict:
+    """The first market of one of these types that carries outcomes."""
+    for market in message["markets"]:
+        if market["market_type"] in market_types and "outcomes" in market:
+            return market
+    raise AssertionError("no priced market of " + str(market_types))
+
+
+LINE_MARKETS = ("total", "ht_total")
+NO_LINE_MARKETS = ("1x2", "double_chance", "draw_no_bet", "both_teams_score", "ht_1x2", "to_qualify")
+
+
 def price_not_above_one(message: dict) -> None:
-    message["markets"][0]["outcomes"][0]["price"] = 1.0
+    priced_market(message, NO_LINE_MARKETS)["outcomes"][0]["price"] = 1.0
 
 
 def line_market_without_line(message: dict) -> None:
-    message["markets"][1]["specifiers"] = {}
+    priced_market(message, LINE_MARKETS)["specifiers"] = {}
 
 
 def line_on_market_without_line(message: dict) -> None:
-    message["markets"][0]["specifiers"] = {"total": "2.5"}
+    priced_market(message, NO_LINE_MARKETS)["specifiers"] = {"total": "2.5"}
 
 
 def whole_number_line(message: dict) -> None:
-    message["markets"][1]["specifiers"] = {"total": "2"}
+    priced_market(message, LINE_MARKETS)["specifiers"] = {"total": "2"}
 
 
 def unknown_market_status(message: dict) -> None:
     message["markets"][0]["market_status"] = "open"
 
 
+def active_market_without_outcomes(message: dict) -> None:
+    del priced_market(message, NO_LINE_MARKETS)["outcomes"]
+
+
+def handed_over_market_with_outcomes(message: dict) -> None:
+    message["markets"][0]["outcomes"] = [
+        {"outcome_id": "x-home", "outcome": "home", "price": 2.0, "probability": 0.5, "active": True},
+        {"outcome_id": "x-away", "outcome": "away", "price": 2.0, "probability": 0.5, "active": True},
+    ]
+
+
+def probability_above_one(message: dict) -> None:
+    priced_market(message, NO_LINE_MARKETS)["outcomes"][0]["probability"] = 1.2
+
+
+def outcome_without_active_flag(message: dict) -> None:
+    del priced_market(message, NO_LINE_MARKETS)["outcomes"][0]["active"]
+
+
+def main_line_on_a_market_without_line(message: dict) -> None:
+    priced_market(message, NO_LINE_MARKETS)["is_main_line"] = True
+
+
+def expected_totals_from_the_live_producer(message: dict) -> None:
+    message["expected_totals"] = 2.7
+    message["expected_supremacy"] = 0.3
+
+
+def expected_totals_without_supremacy(message: dict) -> None:
+    del message["expected_supremacy"]
+
+
+def odds_change_without_match_status(message: dict) -> None:
+    del message["match_status"]
+
+
+def unknown_event_status(message: dict) -> None:
+    message["match_status"]["event_status"] = "paused"
+
+
+def unknown_period_type(message: dict) -> None:
+    message["match_status"]["period_scores"][0]["period_type"] = "half"
+
+
+def clock_text_without_seconds(message: dict) -> None:
+    message["match_status"]["clock"]["match_time"] = "45"
+
+
+def unknown_betting_status(message: dict) -> None:
+    message["betting_status"] = "unknown"
+
+
+def unknown_producer(message: dict) -> None:
+    message["producer"] = "betting_engine"
+
+
+def missing_producer(message: dict) -> None:
+    del message["producer"]
+
+
 def unknown_bet_stop_reason(message: dict) -> None:
     message["reason"] = "weather"
 
 
+def unknown_bet_stop_market_status(message: dict) -> None:
+    message["market_status"] = "closed"
+
+
 def unknown_settlement_result(message: dict) -> None:
     message["markets"][0]["outcomes"][0]["result"] = "half_won"
+
+
+def void_as_a_result(message: dict) -> None:
+    message["markets"][0]["outcomes"][0]["result"] = "void"
 
 
 def price_in_settlement(message: dict) -> None:
@@ -430,6 +528,73 @@ def price_in_settlement(message: dict) -> None:
 
 def unknown_settlement_scope(message: dict) -> None:
     message["settlement_scope"] = "after_replay"
+
+
+def unknown_certainty(message: dict) -> None:
+    message["certainty"] = "final"
+
+
+def missing_certainty(message: dict) -> None:
+    del message["certainty"]
+
+
+def void_factor_without_void_reason(message: dict) -> None:
+    for market in message["markets"]:
+        market.pop("void_reason", None)
+    message["markets"][0]["outcomes"][0]["void_factor"] = 1.0
+
+
+def void_reason_without_void_factor(message: dict) -> None:
+    for market in message["markets"]:
+        if "void_reason" not in market:
+            market["void_reason"] = "draw"
+            return
+    raise AssertionError("every market has a void reason")
+
+
+def unknown_void_factor(message: dict) -> None:
+    message["markets"][0]["outcomes"][0]["void_factor"] = 0.3
+
+
+def rollback_without_markets(message: dict) -> None:
+    message["markets"] = []
+
+
+def rollback_market_with_outcomes(message: dict) -> None:
+    message["markets"][0]["outcomes"] = [{"outcome_id": "x", "outcome": "over", "result": "won"}]
+
+
+def unknown_void_reason(message: dict) -> None:
+    message["void_reason"] = "operator_error"
+
+
+def cancel_without_void_reason(message: dict) -> None:
+    del message["void_reason"]
+
+
+def start_time_without_end_time(message: dict) -> None:
+    message["start_time"] = message["provider_event_time"]
+    message.pop("end_time", None)
+
+
+def unknown_change_type(message: dict) -> None:
+    message["change_type"] = "cancelled"
+
+
+def fixture_change_without_start_time(message: dict) -> None:
+    del message["start_time"]
+
+
+def producer_message_with_fixture_id(message: dict) -> None:
+    message["fixture_id"] = "fx-1"
+
+
+def alive_without_subscribed(message: dict) -> None:
+    del message["subscribed"]
+
+
+def snapshot_complete_without_recovery_id(message: dict) -> None:
+    del message["recovery_id"]
 
 
 BREAKING_CASES = [
@@ -507,17 +672,52 @@ BREAKING_CASES = [
     ("match_update_delta_update_deleted_goal.json", correction_with_nothing_corrected),
     ("match_update_delta_update_deleted_goal.json", deleted_goal_without_score),
     ("match_update_delta_update_deleted_goal.json", deletion_of_a_substitution),
-    ("odds_change.json", wrong_schema_version),
-    ("odds_change.json", price_not_above_one),
-    ("odds_change.json", line_market_without_line),
-    ("odds_change.json", line_on_market_without_line),
-    ("odds_change.json", whole_number_line),
-    ("odds_change.json", unknown_market_status),
+    ("odds_change_live.json", wrong_schema_version),
+    ("odds_change_live.json", price_not_above_one),
+    ("odds_change_live.json", line_market_without_line),
+    ("odds_change_live.json", line_on_market_without_line),
+    ("odds_change_live.json", whole_number_line),
+    ("odds_change_live.json", unknown_market_status),
+    ("odds_change_live.json", active_market_without_outcomes),
+    ("odds_change_live.json", probability_above_one),
+    ("odds_change_live.json", outcome_without_active_flag),
+    ("odds_change_live.json", main_line_on_a_market_without_line),
+    ("odds_change_live.json", expected_totals_from_the_live_producer),
+    ("odds_change_live.json", odds_change_without_match_status),
+    ("odds_change_live.json", unknown_event_status),
+    ("odds_change_live.json", unknown_period_type),
+    ("odds_change_live.json", clock_text_without_seconds),
+    ("odds_change_live.json", unknown_producer),
+    ("odds_change_live.json", missing_producer),
+    ("odds_change_live.json", missing_fixture_id),
+    ("odds_change_prematch.json", expected_totals_without_supremacy),
+    ("odds_change_handed_over.json", handed_over_market_with_outcomes),
+    ("odds_change_betting_status.json", unknown_betting_status),
     ("bet_stop.json", unknown_bet_stop_reason),
     ("bet_stop.json", missing_fixture_id),
+    ("bet_stop_deactivated.json", unknown_bet_stop_market_status),
     ("bet_settlement.json", unknown_settlement_result),
+    ("bet_settlement.json", void_as_a_result),
     ("bet_settlement.json", price_in_settlement),
+    ("bet_settlement.json", void_factor_without_void_reason),
+    ("bet_settlement.json", void_reason_without_void_factor),
+    ("bet_settlement.json", unknown_void_factor),
+    ("bet_settlement_confirmed.json", unknown_certainty),
+    ("bet_settlement_confirmed.json", missing_certainty),
     ("bet_settlement_penalties.json", unknown_settlement_scope),
+    ("bet_settlement_rollback.json", rollback_without_markets),
+    ("bet_settlement_rollback.json", rollback_market_with_outcomes),
+    ("bet_cancel_incorrect_odds.json", unknown_void_reason),
+    ("bet_cancel_incorrect_odds.json", cancel_without_void_reason),
+    ("bet_cancel_whole_match.json", start_time_without_end_time),
+    ("bet_cancel_rollback.json", rollback_without_markets),
+    ("fixture_change.json", unknown_change_type),
+    ("fixture_change.json", fixture_change_without_start_time),
+    ("alive.json", producer_message_with_fixture_id),
+    ("alive.json", alive_without_subscribed),
+    ("alive.json", unknown_producer),
+    ("snapshot_complete.json", snapshot_complete_without_recovery_id),
+    ("snapshot_complete.json", producer_message_with_fixture_id),
 ]
 
 
@@ -566,13 +766,19 @@ def test_examples_cover_every_message_type_and_feed_type():
         "odds_change",
         "bet_stop",
         "bet_settlement",
+        "bet_settlement_rollback",
+        "bet_cancel",
+        "bet_cancel_rollback",
+        "fixture_change",
+        "alive",
+        "snapshot_complete",
     }
     assert feed_types == {"full", "delta", "delta_update"}
 
 
 def test_message_on_the_wrong_topic_schema_is_rejected():
     """An odds message must not pass the live-game schema, and the other way round."""
-    odds_message = load_example("odds_change.json")
+    odds_message = load_example("odds_change_live.json")
     game_message = load_example("match_update_full_half_time.json")
     assert VALIDATORS["livegame"].is_valid(odds_message) is False
     assert VALIDATORS["liveodds"].is_valid(game_message) is False
