@@ -79,7 +79,7 @@ Design rationale: [`docs/design-decisions.md`](docs/design-decisions.md).
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev]"
+python -m pip install -r requirements.txt   # same as: python -m pip install -e ".[dev]"
 Copy-Item .env.example .env        # then fill in your Kafka bootstrap, username, password and CA file path
 ```
 
@@ -142,42 +142,41 @@ python -m ruff check .      # lint
 | `tests/unit/test_markets.py` | Settlement rules per market, the Poisson score table, prices and margin |
 | `tests/unit/test_faults.py` | Each fault type with controlled randomness: invalid (per message type), duplicate, late, reordered |
 | `tests/unit/test_kafka_publisher.py` | Cloud (SASL, mechanism, CA file) vs local settings, reliability settings, delivery receipts |
-| `tests/unit/test_cli.py` | Option validation, pacing with `--speed`, dry-run output, exit codes, using a fake publisher |
+| `tests/unit/test_bronze.py` | Bronze: Kafka source options, the table DDL against the spec, and on a local Spark session (Java 17+, else skipped) the rows' columns and types, parsed vs `invalid_json`, wrong-typed fields, the fault header |
+| `tests/unit/test_cli.py` | Option validation, pacing with `--speed` and its progress lines, dry-run output, exit codes, using a fake publisher |
 | `tests/unit/test_event_schemas.py` | Silver `StructType`s match the JSON Schemas: fields, required fields, types (no Spark session needed) |
 | `tests/unit/test_rules.py` | Contract 1.0 Silver rules (replaced in 8c): all 12 reason codes in DD-05 order; generated SQL |
 
 ## Deploy to Databricks
 
-> **Being rebuilt (Phase 8).** This section describes the Lakeflow version of Phases 3 to 7. It was removed for
-> a fresh start on contract 2.0 (DD-23) and is being rebuilt as Spark Structured Streaming jobs (DD-24). The
-> section is rewritten when the new jobs are deployed.
+> **Being rebuilt in Phase 8c**, one layer at a time on Spark Structured Streaming (DD-24), each deployed and
+> tested before the next. **Bronze is done**; Silver, Gold, the data-quality checks and the dashboard follow. The
+> Lakeflow version of Phases 3 to 7 is in the git history (PRs #6 to #9).
 
-The pipelines and their schemas are deployed with a **Databricks Asset Bundle** ([`databricks.yml`](databricks.yml),
-[`resources/`](resources/)). There is one serverless, triggered pipeline per medallion layer (DD-16). Each update
-processes what is new in its source, then stops. A Job runs the layers in order.
+Everything is deployed with a **Databricks Asset Bundle** ([`databricks.yml`](databricks.yml),
+[`resources/`](resources/)):
 
-| Pipeline | Source → tables | Why separate |
-|---|---|---|
-| **Bronze ingest** (`sports_odds_bronze_ingest_<target>`) | Kafka → `bronze.sports_events` | Raw data keeps landing even when later layers are broken; Kafka keeps only 7 days |
-| **Silver transform** (`sports_odds_silver_transform_<target>`) | Bronze → Silver | Keeps processing what Bronze already holds even when Kafka is unreachable |
-| **Gold transform** (`sports_odds_gold_transform_<target>`) | Silver → Gold | Small, Gold-only code; its own run status and history |
+| Resource | What it is |
+|---|---|
+| Schemas `bronze`, `silver`, `gold`, `ops` | In the catalog of the target (`sports_odds_dev` / `sports_odds_prod`) |
+| Volume `ops.checkpoints` | The streaming checkpoints, one folder per stream (`/Volumes/<catalog>/ops/checkpoints/<stream>`) |
+| Job `sports_odds_medallion_<target>` | One serverless Python task per layer; today `bronze_ingest`. One run at a time, retries, failure e-mails to the deploying user, a schedule that is paused by default |
+| Wheel `sports_odds_lakehouse` | The code in [`src/lakehouse/`](src/lakehouse/), built by the bundle before every deploy and installed on the tasks |
 
-The **medallion Job** (`sports_odds_medallion_<target>`, [`resources/sports_odds.job.yml`](resources/sports_odds.job.yml))
-runs `bronze_ingest → silver_transform → gold_transform → dq_checks`. It has one run at a time, retries and
-timeouts per task, failure e-mails to the deploying user, and a paused hourly schedule.
-Silver runs even if Bronze ingest fails (`run_if: ALL_DONE`), so an unreachable Kafka never blocks the rest.
-Gold runs only after a successful Silver update, so it never builds on a failed one.
-`dq_checks` is a SQL task ([`src/dq/dq_checks.sql`](src/dq/dq_checks.sql), DD-19). It runs 9 checks:
-- every Kafka record routed exactly once;
-- unique event IDs;
-- every injected fault quarantined with its reason;
-- no Gold row behind its latest event;
-- a gap-free history;
-- reconciled feed-health windows;
-- complete partitions.
+**Bronze** (`bronze.sports_events`): the task [`src/jobs/bronze_ingest.py`](src/jobs/bronze_ingest.py) runs the
+transformation in [`src/lakehouse/bronze.py`](src/lakehouse/bronze.py):
+- It reads the Kafka topics with `Trigger.AvailableNow`: everything new, then it stops. The checkpoint in the Volume
+  remembers the offsets, so the next run starts where this one stopped, and every record is written exactly once,
+  also when a failed run is retried.
+- It keeps the Kafka cluster, position, key, headers and raw value of every record, including broken ones.
+- It marks each record `parsed` (a readable JSON object) or `invalid_json`, and extracts a few envelope fields.
+  `parsed` does not mean valid: the contract rules and the quarantine are Silver's job.
+- Each run prints what it added: records per topic and parse status, the Kafka offsets read, the delay from Kafka
+  to Bronze, and the new Bronze total.
 
-Every result goes to `ops.dq_check_results`. The task fails the run, and sends the e-mail, if any check fails.
-Inside each pipeline, Lakeflow orders the tables itself; the Job orders only the pipelines.
+Measured on Free Edition serverless (Spark 4.2.0, environment version 4): every record of a 2,332-record test
+load and of a 45-minute paced match (2,723 records, 22 scheduled runs) arrived exactly once; with the job every
+2 minutes, records reached Bronze about **1 minute** after Kafka (52 to 69 s on average per run).
 
 **One-time setup**
 
@@ -200,67 +199,41 @@ Inside each pipeline, Lakeflow orders the tables itself; the Job orders only the
    ```
 
    [`notebooks/00_kafka_connectivity_check.py`](notebooks/00_kafka_connectivity_check.py) checks the secrets and
-   the connection from serverless compute before the pipelines run.
+   the connection from serverless compute before the first job run.
 
 **Deploy and run**
 
 ```powershell
 databricks bundle validate -t dev --profile <profile>
-databricks bundle deploy   -t dev --profile <profile>   # schemas, pipelines, the medallion Job and the dashboard
-databricks bundle run sports_odds_medallion -t dev --profile <profile>   # Job: all layers + DQ checks
-# Test the failure alert: adds one check that always fails (red run, failure e-mail)
-databricks bundle run sports_odds_medallion -t dev --profile <profile> --params dq_force_failure=true
-databricks bundle run sports_odds_pipeline  -t dev --profile <profile>   # Bronze ingest only: Kafka  -> Bronze
-databricks bundle run sports_odds_silver    -t dev --profile <profile>   # Silver only:        Bronze -> Silver
-databricks bundle run sports_odds_gold      -t dev --profile <profile>   # Gold only:          Silver -> Gold
-# Rebuild one Gold table from Silver (e.g. after changing its rules); the other tables run a normal update:
-databricks bundle run sports_odds_gold      -t dev --profile <profile> --full-refresh table:live_fixture_history
+databricks bundle deploy   -t dev --profile <profile>   # builds the wheel; schemas, Volume and Job
+databricks bundle run sports_odds_medallion -t dev --profile <profile>   # one run of every task
 ```
 
-| Target | Catalog | Pipelines and Job | Notes |
-|---|---|---|---|
-| `dev` (default) | `sports_odds_dev` | `sports_odds_bronze_ingest_dev`, `sports_odds_silver_transform_dev`, `sports_odds_gold_transform_dev`, `sports_odds_medallion_dev` | Development pipeline settings, schedules paused |
-| `prod` | `sports_odds_prod` | `sports_odds_bronze_ingest_prod`, `sports_odds_silver_transform_prod`, `sports_odds_gold_transform_prod`, `sports_odds_medallion_prod` | Production mode |
+While Phase 8c is in progress, the `dev` target reads the test topic `connectivity.test` (stream
+`bronze_connectivity_test`); it switches to the two real topics once every layer passes.
+
+**Live demo** (a scheduled job picking up a paced producer):
+
+```powershell
+# 1. Run the Job every 2 minutes
+databricks bundle deploy -t dev --profile <profile> --var="job_schedule_cron=0 0/2 * * * ?" --var="job_pause_status=UNPAUSED"
+# 2. Produce one match at about 1 message per second (~45 minutes); it prints its progress every 10 s
+python -m producer --seed 43 --fixtures 1 --speed 3 --livegame-topic connectivity.test --liveodds-topic connectivity.test
+# 3. Watch each run's bronze_ingest output in the Jobs UI, then pause the schedule again
+databricks bundle deploy -t dev --profile <profile>
+```
+
+| Target | Catalog | Notes |
+|---|---|---|
+| `dev` (default) | `sports_odds_dev` | Schedule paused unless `job_pause_status=UNPAUSED` |
+| `prod` | `sports_odds_prod` | Production mode |
 
 Both targets use the same schema and table names, so `sports_odds_dev.bronze.sports_events` and
-`sports_odds_prod.bronze.sports_events` have the same structure. Each pipeline publishes its event log to `ops`:
-`ops.pipeline_event_log` (Bronze ingest: Kafka progress, Bronze checks), `ops.silver_event_log`
-(Silver checks) and `ops.gold_event_log` (Gold). The Bronze ingest pipeline has `prevent_destroy`: deleting it
-would drop Bronze, the only durable copy of the Kafka data. Its bundle resource key is still `sports_odds_pipeline`, because renaming a key
-would re-create the pipeline.
-
-**Bronze** (`bronze.sports_events`, [`src/pipelines/bronze/bronze.py`](src/pipelines/bronze/bronze.py)) reads both topics
-into one append-only table:
-- It keeps the Kafka cluster, position, key, headers and raw value of every record, including malformed ones.
-- Each Kafka cluster has its own append flow and checkpoint. The flow `kafka_aiven` reads Aiven; the 511
-  records read from Confluent Cloud in Phase 3 stay in the table with `kafka_cluster` = NULL (DD-17).
-- It marks each record `parsed` or `invalid_json`, and extracts a few fields best-effort.
-- Warn-only expectations (`valid_json`, `has_event_key`, `has_event_id`, `known_event_type`) count problems
-  without dropping rows. Contract rules and quarantine are Silver's job.
-- Full refresh is disabled, so Bronze can't be truncated (Kafka keeps data for 7 days only).
-
-**Silver** ([`src/pipelines/silver/silver.py`](src/pipelines/silver/silver.py)) routes every Bronze record to exactly one
-table:
-- `silver.livegame_events` or `silver.liveodds_events`: valid records, typed and deduplicated on `event_id`.
-- `silver.sports_events_quarantine`: every invalid record, with all the reason codes it failed and the first one.
-
-The payload `StructType`s and the 12 rules live in [`src/lakehouse/`](src/lakehouse/) and are
-unit-tested against the JSON Schemas. A record that breaks a rule is never dropped and never fails the stream.
-
-**Gold** ([`src/pipelines/gold/`](src/pipelines/gold/)) serves the matches and the feed health:
-- `live_fixture_current` and `live_odds_current` ([`current_state.py`](src/pipelines/gold/current_state.py)):
-  AUTO CDC flows, SCD type 1. A row changes only for an event with a higher sequence (DD-07).
-- `live_fixture_history` ([`history.py`](src/pipelines/gold/history.py)): AUTO CDC, SCD type 2. A new version
-  starts only when the match state changes (status, period, score); the clock updates the open version in place.
-- `bookmaker_live_metrics` ([`bookmaker_metrics.py`](src/pipelines/gold/bookmaker_metrics.py)): a materialized
-  view of 5-minute trading KPIs, with sport and competition from `live_fixture_current` (DD-10).
-- `pipeline_quality_metrics` and `kafka_partition_progress` ([`feed_health.py`](src/pipelines/gold/feed_health.py)):
-  materialized views over Bronze, Silver and quarantine, per Kafka cluster. Every window reconciles:
-  input = valid + duplicates + quarantined.
-
-The match tables cover fixtures with unique IDs (`fx-…`, DD-18). The feed-health views cover every Bronze record.
+`sports_odds_prod.bronze.sports_events` have the same structure.
 
 ## Dashboard
+
+> Not deployed during the Phase 8c rebuild: it reads the Gold tables, so it comes back with Gold (8d / 8e).
 
 **Sports Odds Live** is an AI/BI dashboard deployed by the bundle
 ([`src/dashboards/sports_odds_dashboard.lvdash.json`](src/dashboards/sports_odds_dashboard.lvdash.json), DD-20).
@@ -312,8 +285,10 @@ databricks bundle generate dashboard --resource sports_odds_dashboard --force -t
   - [x] 8b-3: odds topic shaped like a live odds feed: pre-match and live producers with a handover,
     changed-only odds with match status, live and confirmed settlements, rollbacks, bet cancels, fixture changes,
     `alive` and recovery after a producer outage
-  - [ ] 8c-0: spike on serverless: `AvailableNow`, Volume checkpoint, Kafka SASL, `foreachBatch` + `MERGE`
-  - [ ] 8c: Bronze and Silver as Structured Streaming jobs; deltas merged into complete match states
+  - [x] 8c-0: Bronze as a Structured Streaming job on serverless: the lakehouse wheel, `AvailableNow`, a Volume
+    checkpoint, Kafka SASL; exactly once, about 1 minute from Kafka to Bronze on a 2-minute schedule
+  - [ ] 8c: Silver as Structured Streaming jobs: `foreachBatch` + `MERGE`, deltas merged into complete match
+    states
   - [ ] 8d: Gold for BI and the trading desk: match incidents, market availability, settlement results
   - [ ] 8e: data-quality checks and dashboard for 2.0
   - [ ] 8f (optional): the same processing code on open-source Spark + Delta with the local Kafka, Spark tests in CI
@@ -331,14 +306,36 @@ Folders are added as each roadmap item is completed:
 ├── infra/           # local Kafka (Docker Compose)
 ├── tools/           # operational utilities (connectivity check)
 ├── notebooks/       # Databricks notebooks
-├── src/pipelines/   # Lakeflow pipeline source, one folder per layer: bronze/, silver/, gold/
-├── src/lakehouse/   # event schemas (StructType) and validation rules used by the pipelines (unit-tested)
+├── src/jobs/        # job entry points, one script per streaming task (Databricks glue: parameters, secrets)
+├── src/lakehouse/   # layer transformations, event schemas and rules: plain PySpark, built as a wheel (unit-tested)
 ├── src/dq/          # data-quality checks run by the medallion Job (SQL task)
 ├── src/dashboards/  # AI/BI dashboard definition (.lvdash.json), deployed by the bundle
-├── resources/       # Asset Bundle resources: schemas, one pipeline per layer, the medallion Job, the dashboard
+├── resources/       # Asset Bundle resources: schemas, the checkpoints Volume, the medallion Job (more per stage)
 ├── tests/           # unit and contract tests (pytest)
 └── databricks.yml   # Asset Bundle configuration (dev / prod targets)
 ```
+
+## Code conventions
+
+The code is written to be read by a junior data engineer: explicit loops and named functions (no comprehensions,
+lambdas or closures), a short example before each `return`, and comments that explain *why*, not *what*.
+
+- **Logic and glue are separate:** `src/lakehouse/` holds what a layer does, in plain PySpark with no Databricks
+  API (tested with pytest); `src/jobs/` holds how it runs on Databricks (job parameters, secrets, starting the
+  stream). One pair per layer, for example `lakehouse/bronze.py` and `jobs/bronze_ingest.py`.
+
+Naming rules:
+
+1. **DataFrames** end in `_df`, streaming DataFrames in `_stream_df`. A function that accepts either uses `_df`.
+2. **Yes / no conditions** start with `is_` or `has_` (`is_valid_json_object`), never `_or_not`.
+3. **Names say what is inside**, with the system in front where it helps: `kafka_secrets`, `kafka_source_options`,
+   `headers_text_map`, `payload_text`.
+4. **Column names** come from the table specification ([`schemas/bronze-silver-gold.md`](schemas/bronze-silver-gold.md))
+   and are never renamed in code; variables may differ from them.
+5. **Functions** are a verb plus what they act on: `read_kafka_secrets`, `run_stream`, `print_ingest_summary`,
+   `to_bronze_rows`.
+6. **One word for one idea:** *rows* for table rows (`to_bronze_rows`, `bronze_rows_df`), *records* only for
+   Kafka messages.
 
 ## Disclaimer
 

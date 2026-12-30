@@ -207,6 +207,36 @@ def test_paced_run_takes_event_time_divided_by_speed(monkeypatch):
     assert clock.total_slept == pytest.approx(event_seconds / 60, abs=0.01)
 
 
+def test_paced_run_prints_progress_every_ten_seconds(monkeypatch, capsys):
+    use_fake_clock(monkeypatch)
+    records = make_records(fixture_count=1)
+    event_seconds = (cli.parse_event_time(records[-1]) - cli.parse_event_time(records[0])).total_seconds()
+
+    cli.send_paced(records, 60, FakePublisher(None).send)
+
+    progress_lines = []
+    for line in capsys.readouterr().err.splitlines():
+        if line.startswith("[producer] sent "):
+            progress_lines.append(line)
+    # The run takes event_seconds / 60 seconds on the clock; one line per 10 s (give or take one).
+    expected_lines = int(event_seconds / 60 / cli.PROGRESS_EVERY_SECONDS)
+    assert abs(len(progress_lines) - expected_lines) <= 1
+    assert " of " + str(len(records)) + " records (" in progress_lines[0]
+    assert ", event time " in progress_lines[0]
+
+
+def test_unpaced_run_prints_no_progress(monkeypatch, capsys):
+    use_fake_clock(monkeypatch)
+    cli.send_paced(make_records(fixture_count=1), 0, FakePublisher(None).send)
+    assert "[producer] sent " not in capsys.readouterr().err
+
+
+def test_progress_line():
+    event_time = datetime(2026, 12, 30, 13, 22, 10, tzinfo=timezone.utc)
+    line = cli.progress_line(340, 2723, event_time)
+    assert line == "[producer] sent 340 of 2723 records (12%), event time 13:22:10"
+
+
 def test_late_shift_covers_the_requested_minutes():
     records = make_records(fixture_count=1)
     run_minutes = (cli.parse_event_time(records[-1]) - cli.parse_event_time(records[0])).total_seconds() / 60

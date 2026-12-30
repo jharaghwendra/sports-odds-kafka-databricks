@@ -1,11 +1,11 @@
-# Databricks Asset Bundle: deploys the Unity Catalog objects, the layer pipelines and the medallion Job.
+# Databricks Asset Bundle: the Unity Catalog objects and the medallion Job on Spark Structured Streaming (DD-24).
 #
 #   databricks bundle validate -t dev --profile <your-profile>
-#   databricks bundle deploy   -t dev --profile <your-profile>
-#   databricks bundle run sports_odds_medallion -t dev --profile <your-profile>   # Job: all layers + DQ checks
-#   databricks bundle run sports_odds_pipeline  -t dev --profile <your-profile>   # Bronze ingest only: Kafka -> Bronze
-#   databricks bundle run sports_odds_silver    -t dev --profile <your-profile>   # Silver only:   Bronze -> Silver
-#   databricks bundle run sports_odds_gold      -t dev --profile <your-profile>   # Gold only:     Silver -> Gold
+#   databricks bundle deploy   -t dev --profile <your-profile>    # builds the lakehouse wheel first
+#   databricks bundle run sports_odds_medallion -t dev --profile <your-profile>
+#
+# Phase 8c rebuilds the layers one at a time, each deployed and tested before the next (DD-23: everything
+# started empty). Silver, Gold, the data-quality checks and the dashboard are added back stage by stage.
 #
 # The workspace host is intentionally not set here: it comes from the CLI profile (or DATABRICKS_HOST in CI),
 # so no workspace-specific details are committed to the public repository.
@@ -13,10 +13,20 @@
 bundle:
   name: sports_odds_streaming
 
-include:
-  - resources/*.yml
+# The lakehouse package is built as a wheel before every deploy and installed on the job tasks.
+artifacts:
+  lakehouse:
+    type: whl
+    path: ./src
+    build: python -m pip wheel --no-deps --wheel-dir dist .
 
-# Upload only what the pipelines need. Git-ignored files (e.g. .env) are never uploaded.
+# Only the resources of the stages built so far.
+include:
+  - resources/sports_odds.schemas.yml
+  - resources/sports_odds.volumes.yml
+  - resources/sports_odds.job.yml
+
+# Upload only what the jobs need. Git-ignored files (e.g. .env, src/dist) are never uploaded.
 sync:
   exclude:
     - .github/**
@@ -45,42 +55,59 @@ variables:
   kafka_sasl_mechanism:
     description: SASL mechanism of the Kafka cluster (SCRAM-SHA-256, SCRAM-SHA-512 or PLAIN).
     default: SCRAM-SHA-256
-  livegame_topic:
-    description: Kafka topic with live-game events.
-    default: sports.livegame.v1
-  liveodds_topic:
-    description: Kafka topic with live-odds events.
-    default: sports.liveodds.v1
-  gold_fixture_prefix:
+  kafka_class_prefix:
     description: >-
-      Gold reads only fixtures whose ID starts with this prefix (DD-18). The producer writes unique IDs
-      (fx-<start time>-0001) since Phase 5; older test runs reused fixture-0001 and stay out of Gold.
-    default: fx-
-  sql_warehouse_id:
+      Prefix of the Kafka client classes: "kafkashaded." on Databricks, which ships a renamed copy of the client,
+      and empty on Apache Spark (DD-24).
+    default: kafkashaded.
+  kafka_topics:
+    description: Comma-separated Kafka topics Bronze reads.
+    default: sports.livegame.v1,sports.liveodds.v1
+  bronze_stream_name:
     description: >-
-      SQL warehouse for the data-quality checks (DD-19) and the dashboard (DD-20). Looked up by name at deploy
-      time, so no workspace-specific ID is committed.
-    lookup:
-      warehouse: Serverless Starter Warehouse
+      Name of the Bronze stream: its checkpoint folder in the Volume and the transaction ID of its appends.
+      A new name starts a new checkpoint (and reads the topics from starting_offsets again).
+    default: bronze_kafka_aiven
   starting_offsets:
     description: Where a brand-new Bronze stream starts reading. After the first run, the checkpoint decides.
     default: earliest
   max_offsets_per_trigger:
     description: Upper bound on Kafka records read per micro-batch.
     default: "10000"
+  lakehouse_version:
+    description: Version of the lakehouse wheel; must match src/pyproject.toml.
+    default: "0.1.0"
+  serverless_environment_version:
+    description: Serverless environment version of the job tasks (Python, Spark Connect and library versions).
+    default: "4"
+  job_schedule_cron:
+    description: >-
+      When the medallion Job runs (Quartz cron, UTC). Hourly by default; "0 0/2 * * * ?" (every 2 minutes) for a
+      live demo together with a paced producer (--speed).
+    default: "0 0 * * * ?"
+  job_pause_status:
+    description: >-
+      PAUSED (default) or UNPAUSED. A schedule only runs when UNPAUSED. Pause it again after a demo, because every
+      run uses serverless compute.
+    default: PAUSED
 
 targets:
   # Each environment has its own catalog, so object names stay identical across environments
   # (sports_odds_dev.bronze.sports_events, sports_odds_prod.bronze.sports_events).
-  # That is why dev uses presets instead of 'mode: development', which would rename the schemas
-  # to dev_<user>_bronze and break the shared table spec.
+  # That is why dev does not use 'mode: development', which would rename the schemas to dev_<user>_bronze and
+  # break the shared table spec. Schedules stay paused through job_pause_status (PAUSED by default).
+  #
+  # Live demo: run every 2 minutes, then pause again with a plain deploy:
+  #   databricks bundle deploy -t dev --var="job_schedule_cron=0 0/2 * * * ?" --var="job_pause_status=UNPAUSED"
+  #   databricks bundle deploy -t dev
   dev:
     default: true
-    presets:
-      pipelines_development: true
-      trigger_pause_status: PAUSED
     variables:
       catalog: sports_odds_dev
+      # Phase 8c tests every stage on the connectivity.test topic first. Switch back to the defaults
+      # (the two real topics, stream bronze_kafka_aiven) once all layers pass.
+      kafka_topics: connectivity.test
+      bronze_stream_name: bronze_connectivity_test
 
   prod:
     mode: production

@@ -1,0 +1,22 @@
+# The lakehouse package as its own wheel, installed on the serverless job tasks (DD-24).
+#
+# Built by the bundle (databricks.yml -> artifacts.lakehouse) before every deploy:
+#   python -m pip wheel --no-deps --wheel-dir dist .
+# The version must match the bundle variable lakehouse_version, which names the wheel file in the job.
+#
+# No dependencies: PySpark and Delta come with the serverless environment. The producer is a separate
+# project (the root pyproject.toml) and is not part of this wheel.
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sports-odds-lakehouse"
+version = "0.1.0"
+description = "Bronze, Silver and Gold transformations of the sports live-betting lakehouse"
+requires-python = ">=3.10"
+license = "MIT"
+
+[tool.setuptools]
+packages = ["lakehouse"]

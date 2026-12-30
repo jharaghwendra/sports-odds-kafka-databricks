@@ -30,6 +30,7 @@ from producer.simulator import MATCH_MINUTES_ESTIMATE, SimulationSettings, fixtu
 DEFAULT_LIVEGAME_TOPIC = "sports.livegame.v1"
 DEFAULT_LIVEODDS_TOPIC = "sports.liveodds.v1"
 LATE_DELAY_MINUTES = 15  # late records arrive about 15 minutes of event time after they were due
+PROGRESS_EVERY_SECONDS = 10  # a paced run prints a progress line this often (wall-clock seconds)
 SCENARIO_NAMES = (
     "goal_cancelled",
     "card_deleted",
@@ -254,23 +255,42 @@ def print_record(record: OutgoingRecord) -> None:
     print(json.dumps(line, separators=(",", ":")), flush=True)
 
 
+def progress_line(sent: int, total: int, event_time: datetime) -> str:
+    """One progress line for a paced run, e.g. while a consumer is watching the topic."""
+    percent = int(sent * 100 / total)
+    line = f"[producer] sent {sent} of {total} records ({percent}%), event time {event_time:%H:%M:%S}"
+
+    # Example: progress_line(340, 2723, 13:22:10) -> "[producer] sent 340 of 2723 records (12%), event time 13:22:10"
+    return line
+
+
 def send_paced(records: list[OutgoingRecord], speed: float, send_one) -> int:
-    """Give every record to send_one (a function), waiting between records as --speed asks. Returns the count sent."""
+    """Give every record to send_one (a function), waiting between records as --speed asks. Returns the count sent.
+
+    A paced run (--speed above 0) prints a progress line to stderr every PROGRESS_EVERY_SECONDS.
+    """
     if not records:
         return 0
 
     first_event_time = parse_event_time(records[0])
     run_started = time.monotonic()
+    next_progress_at = PROGRESS_EVERY_SECONDS
     sent = 0
 
     for record in records:
+        event_time = parse_event_time(record)
         seconds_elapsed = time.monotonic() - run_started
-        wait = seconds_to_wait(first_event_time, parse_event_time(record), speed, seconds_elapsed)
+        wait = seconds_to_wait(first_event_time, event_time, speed, seconds_elapsed)
         if wait > 0:
             time.sleep(wait)
 
         send_one(record)
         sent = sent + 1
+
+        seconds_elapsed = time.monotonic() - run_started
+        if speed > 0 and seconds_elapsed >= next_progress_at:
+            print(progress_line(sent, len(records), event_time), file=sys.stderr, flush=True)
+            next_progress_at = seconds_elapsed + PROGRESS_EVERY_SECONDS
 
     # Example: 3,000 records sent returns 3000
     return sent

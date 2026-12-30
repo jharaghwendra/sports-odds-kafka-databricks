@@ -142,12 +142,19 @@ is due (its event time − the first event time) ÷ speed seconds after the run 
 |---|---|---|
 | `0` (default) | a few seconds | tests, backfills, a quick load |
 | `1` | about 2 hours | a real-time demo |
+| `3` | about 45 minutes (about 1 message per second) | watching a scheduled Bronze job pick up each batch |
 | `10` | about 12 minutes | watching the dashboard update |
 | `60` | about 2 minutes | a quick look at the pacing |
 
 ```powershell
 python -m producer --speed 10                          # paced publish to the cloud cluster
 python -m producer --dry-run --speed 60 --fixtures 1   # watch messages scroll by, no Kafka needed
+```
+
+While a paced run sends, it prints a progress line to stderr every 10 seconds:
+
+```text
+[producer] sent 340 of 2723 records (12%), event time 13:22:10
 ```
 
 Late and reordered records are sent as soon as their turn comes. Ctrl+C stops a paced publish; the records

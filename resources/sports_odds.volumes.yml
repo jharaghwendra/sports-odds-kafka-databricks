@@ -1,0 +1,12 @@
+# Unity Catalog Volume for the streaming checkpoints (DD-24): one folder per stream,
+# /Volumes/<catalog>/ops/checkpoints/<stream name>. A checkpoint is never shared or reused; a new stream name
+# starts a new checkpoint.
+
+resources:
+  volumes:
+    checkpoints:
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.ops.name}
+      name: checkpoints
+      volume_type: MANAGED
+      comment: Structured Streaming checkpoints, one folder per stream (DD-24).

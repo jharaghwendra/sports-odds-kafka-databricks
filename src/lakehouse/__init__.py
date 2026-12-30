@@ -1,4 +1,5 @@
-"""Shared lakehouse logic (event schemas and validation rules), imported by the pipeline source in src/pipelines/.
+"""Shared lakehouse logic: the layer transformations, event schemas and validation rules.
 
-No Spark session is needed to use it, so it is unit-tested locally (pyspark is only used for its type classes).
+DataFrame-in, DataFrame-out functions with no Databricks API (DD-24), packaged as a wheel (src/pyproject.toml)
+and installed on the serverless job tasks, whose entry points are in src/jobs/.
 """
