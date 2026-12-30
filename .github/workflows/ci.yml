@@ -38,6 +38,13 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
+      # The lakehouse tests run on a local Spark session, which needs Java 17 or later (DD-24).
+      - name: Set up Java (for local Spark)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
       - name: Install project with dev dependencies
         run: |
           python -m pip install --upgrade pip

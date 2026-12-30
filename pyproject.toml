@@ -19,8 +19,9 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.8",
     "jsonschema>=4.23",
-    # Only the type classes (StructType etc.) are used in tests; no Spark session or Java is needed.
-    "pyspark>=3.5,<5",
+    # The lakehouse tests run on a local Spark session (they need Java 17+ and are skipped without it).
+    # Pinned to the Spark version of the serverless environment the jobs run on (4.2.0, environment version 4).
+    "pyspark>=4.2,<4.3",
 ]
 
 [project.scripts]

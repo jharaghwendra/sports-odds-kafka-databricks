@@ -36,13 +36,14 @@ bronze + silver + gold ──► (dq_checks task) ──► ops.dq_check_results
 
 Immutable copy of every Kafka record from both topics (DD-02). Append-only.
 Unique key: `(kafka_cluster, kafka_topic, kafka_partition, kafka_offset)`, where a NULL `kafka_cluster` counts
-as one value (the Confluent records of Phase 3). Cluster by: `ingest_date`, `kafka_topic`.
-Requires the Kafka source option `includeHeaders = true`.
-Full refresh is disabled (`pipelines.reset.allowed = false`). Warn-only expectations, which count failures and
-never drop rows: `valid_json`, `has_event_key`, `has_event_id`, `known_event_type`.
-Implementation: [`../src/pipelines/bronze/bronze.py`](../src/pipelines/bronze/bronze.py), in the Bronze ingest
-pipeline (DD-16). The table is declared with `create_streaming_table`; one append flow per Kafka cluster
-writes into it, each with its own checkpoint (`kafka_aiven` since DD-17).
+as one value (the Confluent records of Phase 3; none since the fresh start, DD-23). Cluster by: `ingest_date`,
+`kafka_topic`. Requires the Kafka source option `includeHeaders = true`.
+Implementation (DD-24): the Structured Streaming task [`../src/jobs/bronze_ingest.py`](../src/jobs/bronze_ingest.py)
+runs [`../src/lakehouse/bronze.py`](../src/lakehouse/bronze.py) with `Trigger.AvailableNow`. The table is created
+by `bronze_table_ddl()` on the first run; the stream appends to it through the Delta sink, with its checkpoint in
+`/Volumes/<catalog>/ops/checkpoints/<stream name>`, so every Kafka record is written exactly once.
+`parse_status = 'parsed'` means only that the value is a readable JSON object; it does not mean a valid event
+(Silver checks the contract, DD-03, DD-04). No Bronze checks drop or block rows.
 
 | Column | Type | Definition |
 |---|---|---|

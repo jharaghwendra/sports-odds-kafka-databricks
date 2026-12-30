@@ -1,0 +1,14 @@
+# Everything needed to work on this project locally: the producer, the tests and the linter.
+#
+#   python -m pip install -r requirements.txt
+#
+# The package list itself lives in pyproject.toml (one place, so it cannot drift). This line installs the
+# project in editable mode with its "dev" extras, which today means:
+#
+#   producer:  confluent-kafka (Kafka client), python-dotenv (.env settings)
+#   dev:       pytest, ruff, jsonschema (contract tests), pyspark (lakehouse tests)
+#
+# The Spark tests also need Java 17+; without it they are skipped (they always run in CI).
+# The Databricks jobs do not use this file: their code is the lakehouse wheel (src/pyproject.toml), and
+# PySpark comes with the serverless environment.
+-e .[dev]

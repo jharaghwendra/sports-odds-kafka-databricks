@@ -1,4 +1,4 @@
-# One schema per medallion layer, plus `ops` for operational tables such as the pipeline event log (DD-01).
+# One schema per medallion layer, plus `ops` for operational objects such as the checkpoints Volume (DD-01).
 #
 # The catalog itself (${var.catalog}) is a prerequisite and is NOT managed by this bundle: on Databricks Free
 # Edition, catalogs on Default Storage can only be created in the UI. See the "Deploy to Databricks" section
@@ -24,4 +24,4 @@ resources:
     ops:
       catalog_name: ${var.catalog}
       name: ops
-      comment: Operational tables, e.g. the pipeline event log (DD-13).
+      comment: Operational objects - the streaming checkpoints Volume and the stream batch log (DD-24).

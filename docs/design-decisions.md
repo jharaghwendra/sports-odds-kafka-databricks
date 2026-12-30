@@ -700,7 +700,8 @@ over the streaming logic and processing code that also runs on other Spark platf
 - **Checkpoints:** one per stream, in a Unity Catalog Volume, with a path per target and per stream. A checkpoint
   is never shared or reused.
 - **Writes:**
-  - Bronze: append.
+  - Bronze: append through the Delta streaming sink. The checkpoint and the sink together write every Kafka
+    record exactly once, also when a run is retried, so Bronze needs no `foreachBatch`.
   - Silver: append for events; `foreachBatch` with Delta `MERGE` for the merged match state (DD-22).
   - Gold: `foreachBatch` with `MERGE` for current state (SCD 1) and history (SCD 2), ordered by the DD-07 sequence.
     Metrics are rebuilt by batch steps.
@@ -710,19 +711,31 @@ over the streaming logic and processing code that also runs on other Spark platf
 - **Code layout:**
   - `src/lakehouse/`: transformation functions, DataFrame in and DataFrame out, with no Databricks APIs. Unit-tested
     with a local Spark session.
-  - Job entry points: one small file per stream. It reads its settings and secrets through a small adapter
-    (Databricks secrets here, environment variables elsewhere), then calls the functions.
+  - `src/jobs/`: one small entry point per stream. It reads its settings (job parameters) and secrets (Databricks
+    secrets here, environment variables elsewhere), then calls the functions.
+  - The lakehouse code is built as its own wheel (`src/pyproject.toml`) by the bundle before every deploy, and
+    installed on the tasks through the job's serverless environment.
 - **Portable functions only** in the processing code. They run on Apache Spark 3.5+ with open-source Delta Lake:
-  - `from_json` instead of `VARIANT` / `try_parse_json`;
+  - standard JSON functions instead of `VARIANT` / `try_parse_json`: `json_object_keys` and `get_json_object` in
+    Bronze, `from_json` with explicit schemas in Silver;
   - the Kafka login module class name comes from configuration, because Databricks uses a shaded name.
 - **What replaces Lakeflow features:**
   - expectations: the Silver quarantine rules (DD-04, DD-05), fail-fast checks in code, and the DQ task (DD-19);
-  - the pipeline event log: each stream's query progress (input rows, durations, offsets behind latest) is written
-    to an `ops` table.
+  - the pipeline event log: each task prints a run summary from its target table (Bronze: records added per topic
+    and parse status, Kafka offsets read, the delay from Kafka to Bronze, the new total). A stream's own progress
+    report is not used: on serverless it is not reliable with `AvailableNow`.
 - **Platform layer, which stays Databricks:** Jobs, Asset Bundles, Unity Catalog, serverless compute, secrets,
   the SQL warehouse of the DQ task and the AI/BI dashboard.
-- **Spike first (Phase 8c-0):** a small serverless job on test tables proves `AvailableNow`, a Volume checkpoint,
-  Kafka with SASL, `foreachBatch` and `MERGE` before any layer is rewritten.
+- **Layer by layer (Phase 8c):** each layer is deployed and tested on the `connectivity.test` topic before the
+  next one is written. `foreachBatch` and `MERGE` are proven with Silver, which needs them.
+- **Phase 8c-0 result (Bronze, 2026-12-30):** on Free Edition serverless, environment version 4 (Spark 4.2.0):
+  - a 2,332-record test load (17 broken JSON, 47 duplicates, 22 other invalid records) arrived exactly once, with
+    every fault label intact; a second run with nothing new read 0 records;
+  - a paced match (2,723 records over 45 minutes, `--speed 3`) with the job scheduled every 2 minutes: 22 runs,
+    none skipped, offsets continuous, no record twice, records in Bronze about 1 minute after Kafka (52 to 69 s
+    on average per run);
+  - local and CI tests pin PySpark to 4.2, the serverless version; the Spark tests run in CI (Java 17) and are
+    skipped on machines without Java.
 
 **Consequences.**
 - More code to own: checkpoints, merge conditions, SCD 2 logic and progress logging. In exchange, every rule is
@@ -731,7 +744,9 @@ over the streaming logic and processing code that also runs on other Spark platf
   changes there: orchestration, catalog and secrets.
 - The decisions that describe Lakeflow mechanics (DD-02, DD-06, DD-07, DD-10, DD-13, DD-16, DD-17) are updated as
   each layer is rebuilt. The Lakeflow version stays in the git history (PRs #6 to #9).
-- Latency stays triggered, as before; the dashboard shows the state as of the last Job run.
+- Latency stays triggered, as before; the dashboard shows the state as of the last Job run. On serverless the
+  schedule sets it: on average about half the interval, because records keep arriving between runs (a 2-minute
+  schedule gave about 1 minute). Always-on streams (`processingTime`) are not available on serverless jobs.
 
 ## DD-25: The producer plays matches second by second and paces sending with --speed
 

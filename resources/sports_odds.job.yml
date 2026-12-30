@@ -1,13 +1,11 @@
-# Medallion Job: runs the layer pipelines in order (DD-16).
+# Medallion Job on Spark Structured Streaming (DD-24), built and tested one layer at a time (Phase 8c):
 #
-#   bronze_ingest  ->  silver_transform  ->  gold_transform  ->  dq_checks
+#   bronze_ingest  ->  (silver, gold and the data-quality checks follow, one stage at a time)
 #
-# Inside each pipeline, Lakeflow orders the tables itself; this Job only orders the pipelines.
-# dq_checks runs the SQL checks in src/dq/dq_checks.sql and fails the run when one fails (DD-19).
+# Every task is a Python script on serverless compute that runs its stream with Trigger.AvailableNow:
+# it processes what is new, then stops. The shared code comes from the lakehouse wheel (src/pyproject.toml).
 #
 #   databricks bundle run sports_odds_medallion -t dev --profile <your-profile>
-#   # Test the failure alert: one extra check that always fails.
-#   databricks bundle run sports_odds_medallion -t dev --profile <your-profile> --params dq_force_failure=true
 
 resources:
   jobs:
@@ -22,69 +20,50 @@ resources:
         on_failure:
           - ${workspace.current_user.userName}
 
-      # Kept paused: runs are started by hand (or from the UI) until scheduling is switched on.
+      # Paused by default; runs are started by hand. Unpaused only for a live demo (see databricks.yml).
+      # If a run is still going when the next one is due, that start is skipped (max_concurrent_runs: 1).
       schedule:
-        quartz_cron_expression: "0 0 * * * ?"
+        quartz_cron_expression: "${var.job_schedule_cron}"
         timezone_id: "UTC"
-        pause_status: PAUSED
+        pause_status: ${var.job_pause_status}
 
-      # Job parameters can be changed per run ("Run now with different parameters" in the UI).
-      parameters:
-        # "true" adds one check that always fails, to test the red run and the failure e-mail (DD-19).
-        - name: dq_force_failure
-          default: "false"
+      # The serverless environment of every task: its version and the lakehouse wheel.
+      environments:
+        - environment_key: lakehouse
+          spec:
+            environment_version: "${var.serverless_environment_version}"
+            dependencies:
+              - ../src/dist/sports_odds_lakehouse-${var.lakehouse_version}-py3-none-any.whl
 
       tasks:
         - task_key: bronze_ingest
-          pipeline_task:
-            pipeline_id: ${resources.pipelines.sports_odds_pipeline.id}
-            full_refresh: false
-          # One retry: attempt 0, then attempt 1. Then Silver starts (run_if ALL_DONE below).
+          environment_key: lakehouse
+          spark_python_task:
+            python_file: ../src/jobs/bronze_ingest.py
+            parameters:
+              - "--catalog"
+              - "${var.catalog}"
+              - "--secret_scope"
+              - "${var.secret_scope}"
+              - "--kafka_cluster"
+              - "${var.kafka_cluster}"
+              - "--sasl_mechanism"
+              - "${var.kafka_sasl_mechanism}"
+              - "--kafka_class_prefix"
+              - "${var.kafka_class_prefix}"
+              - "--topics"
+              - "${var.kafka_topics}"
+              - "--starting_offsets"
+              - "${var.starting_offsets}"
+              - "--max_offsets_per_trigger"
+              - "${var.max_offsets_per_trigger}"
+              # One checkpoint per stream, never shared or reused (DD-24).
+              - "--checkpoint_path"
+              - "/Volumes/${var.catalog}/ops/checkpoints/${var.bronze_stream_name}"
+              - "--stream_name"
+              - "${var.bronze_stream_name}"
+          # One retry. A repeated batch is skipped by Delta (txnAppId / txnVersion), so a retry adds no duplicates.
           max_retries: 1
           min_retry_interval_millis: 60000
           retry_on_timeout: true
           timeout_seconds: 1800
-
-        - task_key: silver_transform
-          depends_on:
-            - task_key: bronze_ingest
-          # ALL_DONE: Silver also runs when Bronze ingest failed (e.g. Kafka unreachable), so whatever Bronze
-          # already holds still reaches Silver. Gold will use the default ALL_SUCCESS on Silver.
-          run_if: ALL_DONE
-          pipeline_task:
-            pipeline_id: ${resources.pipelines.sports_odds_silver.id}
-            full_refresh: false
-          max_retries: 2
-          min_retry_interval_millis: 60000
-          retry_on_timeout: true
-          timeout_seconds: 1800
-
-        - task_key: gold_transform
-          depends_on:
-            - task_key: silver_transform
-          # Default run_if (ALL_SUCCESS): Gold never builds on a failed Silver update.
-          pipeline_task:
-            pipeline_id: ${resources.pipelines.sports_odds_gold.id}
-            full_refresh: false
-          max_retries: 2
-          min_retry_interval_millis: 60000
-          retry_on_timeout: true
-          timeout_seconds: 1800
-
-        - task_key: dq_checks
-          depends_on:
-            - task_key: gold_transform
-          # Default run_if (ALL_SUCCESS): the checks judge a complete, successful run.
-          sql_task:
-            warehouse_id: ${var.sql_warehouse_id}
-            file:
-              path: ../src/dq/dq_checks.sql
-              source: WORKSPACE
-            # Read in the SQL file as named parameter markers (:catalog, :run_id, :force_failure).
-            parameters:
-              catalog: ${var.catalog}
-              run_id: "{{job.run_id}}"
-              force_failure: "{{job.parameters.dq_force_failure}}"
-          # No retry: a failed check is a data problem, and a second attempt would give the same answer.
-          max_retries: 0
-          timeout_seconds: 600
