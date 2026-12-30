@@ -1,0 +1,134 @@
+{
+  "event_id": "a891b9dc-1ef9-43b6-b4c2-7b2216d04977",
+  "event_type": "livegame",
+  "message_type": "match_update",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0004",
+  "provider_event_time": "2026-12-29T15:52:01.000Z",
+  "producer_sequence": 319,
+  "feed_type": "full",
+  "update_reason": "stage_change",
+  "page": 1,
+  "page_count": 1,
+  "header": {
+    "stage": "half_time",
+    "match_clock": {"match_time": "47:15", "match_minute": 45, "stoppage_minute": 2, "running": false},
+    "bet_status": "open",
+    "scout_connected": true,
+    "coverage_level": "basic",
+    "coverage_status": "confirmed",
+    "covered_from": "tv",
+    "expected_latency": "moderate",
+    "var_available": true
+  },
+  "match_info": {
+    "sport": "football",
+    "country": "Synthland",
+    "competition": "Synthetic Cup",
+    "knockout": true,
+    "home_team": "Ashford Albion",
+    "home_abbreviation": "ASH",
+    "away_team": "Stonegate FC",
+    "away_abbreviation": "STO",
+    "scheduled_start": "2026-12-29T15:00:00.000Z",
+    "weather": "good",
+    "pitch_condition": "good",
+    "attendance": 5548,
+    "kick_off_side": "away"
+  },
+  "score": {"home": 1, "away": 0},
+  "period_scores": [{"period": 1, "home": 1, "away": 0}],
+  "stats": {
+    "yellow_cards": {"home": 0, "away": 0},
+    "red_cards": {"home": 0, "away": 0},
+    "corners": {"home": 4, "away": 3},
+    "penalties": {"home": 0, "away": 0}
+  },
+  "incidents": [
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0001",
+      "incident_type": "kick_off",
+      "side": "away",
+      "match_clock": "0:00",
+      "recorded_at": "2026-12-29T15:00:00.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0002",
+      "incident_type": "corner",
+      "side": "away",
+      "match_clock": "3:38",
+      "recorded_at": "2026-12-29T15:03:38.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0003",
+      "incident_type": "corner",
+      "side": "home",
+      "match_clock": "8:55",
+      "recorded_at": "2026-12-29T15:08:55.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0004",
+      "incident_type": "corner",
+      "side": "home",
+      "match_clock": "10:21",
+      "recorded_at": "2026-12-29T15:10:21.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0005",
+      "incident_type": "corner",
+      "side": "home",
+      "match_clock": "12:42",
+      "recorded_at": "2026-12-29T15:12:42.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0006",
+      "incident_type": "corner",
+      "side": "away",
+      "match_clock": "24:20",
+      "recorded_at": "2026-12-29T15:29:06.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0007",
+      "incident_type": "goal",
+      "side": "home",
+      "match_clock": "25:39",
+      "recorded_at": "2026-12-29T15:30:25.000Z",
+      "player": {"player_id": "pl-07-10", "name": "Omar Petrak", "shirt_number": 10},
+      "goal_type": "shot",
+      "assist": {"player_id": "pl-07-28", "name": "Max Petrak", "shirt_number": 28}
+    },
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0008",
+      "incident_type": "var_review",
+      "side": "home",
+      "match_clock": "26:06",
+      "recorded_at": "2026-12-29T15:30:52.000Z",
+      "var_subject": "goal",
+      "reviewed_incident_id": "fx-20261229T145000-0004-inc-0007"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0009",
+      "incident_type": "var_decision",
+      "side": "home",
+      "match_clock": "26:46",
+      "recorded_at": "2026-12-29T15:31:32.000Z",
+      "var_subject": "goal",
+      "var_outcome": "confirmed",
+      "reviewed_incident_id": "fx-20261229T145000-0004-inc-0007"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0012",
+      "incident_type": "corner",
+      "side": "home",
+      "match_clock": "41:39",
+      "recorded_at": "2026-12-29T15:46:25.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0013",
+      "incident_type": "corner",
+      "side": "away",
+      "match_clock": "42:37",
+      "recorded_at": "2026-12-29T15:47:23.000Z"
+    }
+  ]
+}

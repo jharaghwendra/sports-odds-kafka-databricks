@@ -1,0 +1,82 @@
+{
+  "event_id": "81af7bef-e1d0-495b-99b3-7b9246469c54",
+  "event_type": "liveodds",
+  "message_type": "odds_change",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0002",
+  "provider_event_time": "2026-12-29T15:00:00.002Z",
+  "producer_sequence": 11,
+  "producer": "prematch",
+  "match_status": {
+    "event_status": "live",
+    "stage": "first_half",
+    "reporting": true,
+    "score": {"home": 0, "away": 0},
+    "period_scores": [{"period": 1, "period_type": "regular_period", "home": 0, "away": 0}],
+    "clock": {"match_time": "0:00", "remaining_time_in_period": "45:00"},
+    "statistics": {
+      "yellow_cards": {"home": 0, "away": 0},
+      "red_cards": {"home": 0, "away": 0},
+      "yellow_red_cards": {"home": 0, "away": 0},
+      "corners": {"home": 0, "away": 0}
+    }
+  },
+  "expected_totals": 3.18,
+  "expected_supremacy": 0.16,
+  "markets": [
+    {
+      "market_id": "fx-20261229T145000-0002-1x2",
+      "market_type": "1x2",
+      "specifiers": {},
+      "market_status": "handed_over"
+    },
+    {
+      "market_id": "fx-20261229T145000-0002-double_chance",
+      "market_type": "double_chance",
+      "specifiers": {},
+      "market_status": "handed_over"
+    },
+    {
+      "market_id": "fx-20261229T145000-0002-draw_no_bet",
+      "market_type": "draw_no_bet",
+      "specifiers": {},
+      "market_status": "handed_over"
+    },
+    {
+      "market_id": "fx-20261229T145000-0002-total-1.5",
+      "market_type": "total",
+      "specifiers": {"total": "1.5"},
+      "market_status": "handed_over"
+    },
+    {
+      "market_id": "fx-20261229T145000-0002-total-2.5",
+      "market_type": "total",
+      "specifiers": {"total": "2.5"},
+      "market_status": "handed_over"
+    },
+    {
+      "market_id": "fx-20261229T145000-0002-total-3.5",
+      "market_type": "total",
+      "specifiers": {"total": "3.5"},
+      "market_status": "handed_over"
+    },
+    {
+      "market_id": "fx-20261229T145000-0002-both_teams_score",
+      "market_type": "both_teams_score",
+      "specifiers": {},
+      "market_status": "handed_over"
+    },
+    {
+      "market_id": "fx-20261229T145000-0002-ht_1x2",
+      "market_type": "ht_1x2",
+      "specifiers": {},
+      "market_status": "handed_over"
+    },
+    {
+      "market_id": "fx-20261229T145000-0002-ht_total-1.5",
+      "market_type": "ht_total",
+      "specifiers": {"total": "1.5"},
+      "market_status": "handed_over"
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "event_id": "41191499-caef-4057-97ee-a3636f661400",
+  "event_type": "liveodds",
+  "message_type": "bet_settlement",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0003",
+  "provider_event_time": "2026-12-29T15:46:04.000Z",
+  "producer_sequence": 320,
+  "producer": "live",
+  "settlement_scope": "market_decided",
+  "certainty": "live",
+  "markets": [
+    {
+      "market_id": "fx-20261229T145000-0003-total-1.5",
+      "market_type": "total",
+      "specifiers": {"total": "1.5"},
+      "outcomes": [
+        {"outcome_id": "fx-20261229T145000-0003-total-1.5-over", "outcome": "over", "result": "won"},
+        {"outcome_id": "fx-20261229T145000-0003-total-1.5-under", "outcome": "under", "result": "lost"}
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0003-both_teams_score",
+      "market_type": "both_teams_score",
+      "specifiers": {},
+      "outcomes": [
+        {"outcome_id": "fx-20261229T145000-0003-both_teams_score-yes", "outcome": "yes", "result": "won"},
+        {"outcome_id": "fx-20261229T145000-0003-both_teams_score-no", "outcome": "no", "result": "lost"}
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0003-ht_total-1.5",
+      "market_type": "ht_total",
+      "specifiers": {"total": "1.5"},
+      "outcomes": [
+        {"outcome_id": "fx-20261229T145000-0003-ht_total-1.5-over", "outcome": "over", "result": "won"},
+        {"outcome_id": "fx-20261229T145000-0003-ht_total-1.5-under", "outcome": "under", "result": "lost"}
+      ]
+    }
+  ]
+}

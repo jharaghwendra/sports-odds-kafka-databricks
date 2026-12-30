@@ -1,0 +1,12 @@
+{
+  "event_id": "f1af0fae-2e1b-441d-a1dc-8205adfaab8f",
+  "event_type": "liveodds",
+  "message_type": "fixture_change",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0003",
+  "provider_event_time": "2026-12-29T15:00:00.001Z",
+  "producer_sequence": 10,
+  "producer": "prematch",
+  "change_type": "start_time",
+  "start_time": "2026-12-29T15:11:08.000Z"
+}

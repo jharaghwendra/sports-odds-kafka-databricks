@@ -1,0 +1,33 @@
+{
+  "event_id": "73232818-492e-4a1d-809f-540cb1476e85",
+  "event_type": "livegame",
+  "message_type": "match_update",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0003",
+  "provider_event_time": "2026-12-29T15:03:01.000Z",
+  "producer_sequence": 36,
+  "feed_type": "delta",
+  "header": {
+    "stage": "first_half",
+    "match_clock": {"match_time": "3:01", "match_minute": 3, "stoppage_minute": 0, "running": true},
+    "bet_status": "stopped",
+    "scout_connected": true,
+    "coverage_level": "deep",
+    "coverage_status": "confirmed",
+    "covered_from": "venue",
+    "expected_latency": "low",
+    "var_available": true
+  },
+  "incidents": [
+    {
+      "incident_id": "fx-20261229T145000-0003-inc-0012",
+      "incident_type": "var_decision",
+      "side": "home",
+      "match_clock": "3:01",
+      "recorded_at": "2026-12-29T15:03:01.000Z",
+      "var_subject": "goal",
+      "var_outcome": "overturned",
+      "reviewed_incident_id": "fx-20261229T145000-0003-inc-0010"
+    }
+  ]
+}

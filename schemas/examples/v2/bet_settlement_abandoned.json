@@ -1,0 +1,71 @@
+{
+  "event_id": "d3581c4e-9f67-4610-b63b-574a8861d7da",
+  "event_type": "liveodds",
+  "message_type": "bet_settlement",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0003",
+  "provider_event_time": "2026-12-29T16:43:08.004Z",
+  "producer_sequence": 891,
+  "producer": "live",
+  "settlement_scope": "abandoned",
+  "certainty": "live",
+  "markets": [
+    {
+      "market_id": "fx-20261229T145000-0003-1x2",
+      "market_type": "1x2",
+      "specifiers": {},
+      "void_reason": "event_abandoned",
+      "outcomes": [
+        {"outcome_id": "fx-20261229T145000-0003-1x2-home", "outcome": "home", "result": "lost", "void_factor": 1.0},
+        {"outcome_id": "fx-20261229T145000-0003-1x2-draw", "outcome": "draw", "result": "lost", "void_factor": 1.0},
+        {"outcome_id": "fx-20261229T145000-0003-1x2-away", "outcome": "away", "result": "lost", "void_factor": 1.0}
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0003-double_chance",
+      "market_type": "double_chance",
+      "specifiers": {},
+      "void_reason": "event_abandoned",
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0003-double_chance-home_draw",
+          "outcome": "home_draw",
+          "result": "lost",
+          "void_factor": 1.0
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0003-double_chance-home_away",
+          "outcome": "home_away",
+          "result": "lost",
+          "void_factor": 1.0
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0003-double_chance-draw_away",
+          "outcome": "draw_away",
+          "result": "lost",
+          "void_factor": 1.0
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0003-draw_no_bet",
+      "market_type": "draw_no_bet",
+      "specifiers": {},
+      "void_reason": "event_abandoned",
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0003-draw_no_bet-home",
+          "outcome": "home",
+          "result": "lost",
+          "void_factor": 1.0
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0003-draw_no_bet-away",
+          "outcome": "away",
+          "result": "lost",
+          "void_factor": 1.0
+        }
+      ]
+    }
+  ]
+}

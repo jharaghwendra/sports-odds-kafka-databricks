@@ -1,0 +1,12 @@
+{
+  "event_id": "d466b7cc-3978-41c1-bfd4-a0f2b9eaf288",
+  "event_type": "liveodds",
+  "message_type": "bet_cancel",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0005",
+  "provider_event_time": "2026-12-29T16:29:36.001Z",
+  "producer_sequence": 544,
+  "producer": "live",
+  "void_reason": "incorrect_odds",
+  "markets": [{"market_id": "fx-20261229T145000-0005-1x2", "market_type": "1x2", "specifiers": {}}]
+}

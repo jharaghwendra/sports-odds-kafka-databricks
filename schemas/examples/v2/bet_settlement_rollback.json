@@ -1,0 +1,11 @@
+{
+  "event_id": "de295b1c-8c9c-4563-ac62-5ebe1daf4420",
+  "event_type": "liveodds",
+  "message_type": "bet_settlement_rollback",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0001",
+  "provider_event_time": "2026-12-29T16:13:03.002Z",
+  "producer_sequence": 427,
+  "producer": "live",
+  "markets": [{"market_id": "fx-20261229T145000-0001-total-2.5", "market_type": "total", "specifiers": {"total": "2.5"}}]
+}

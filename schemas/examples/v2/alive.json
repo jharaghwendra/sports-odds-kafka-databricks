@@ -1,0 +1,10 @@
+{
+  "event_id": "ba2400aa-3e80-4b73-9a12-563dadc3d0f6",
+  "event_type": "liveodds",
+  "message_type": "alive",
+  "schema_version": "2.0",
+  "provider_event_time": "2026-12-29T15:24:48.000Z",
+  "producer_sequence": 206,
+  "producer": "live",
+  "subscribed": false
+}

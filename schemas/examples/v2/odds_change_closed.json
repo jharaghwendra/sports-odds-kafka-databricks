@@ -1,0 +1,46 @@
+{
+  "event_id": "d14e5724-8d4c-47f9-aeb2-aa9d78ffd4fa",
+  "event_type": "liveodds",
+  "message_type": "odds_change",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0002",
+  "provider_event_time": "2026-12-29T17:05:08.005Z",
+  "producer_sequence": 726,
+  "producer": "prematch",
+  "match_status": {
+    "event_status": "closed",
+    "stage": "ended",
+    "reporting": true,
+    "score": {"home": 1, "away": 3},
+    "period_scores": [
+      {"period": 1, "period_type": "regular_period", "home": 0, "away": 1},
+      {"period": 2, "period_type": "regular_period", "home": 1, "away": 2}
+    ],
+    "statistics": {
+      "yellow_cards": {"home": 1, "away": 1},
+      "red_cards": {"home": 0, "away": 0},
+      "yellow_red_cards": {"home": 0, "away": 0},
+      "corners": {"home": 1, "away": 6}
+    }
+  },
+  "markets": [
+    {
+      "market_id": "fx-20261229T145000-0002-1x2",
+      "market_type": "1x2",
+      "specifiers": {},
+      "market_status": "settled"
+    },
+    {
+      "market_id": "fx-20261229T145000-0002-double_chance",
+      "market_type": "double_chance",
+      "specifiers": {},
+      "market_status": "settled"
+    },
+    {
+      "market_id": "fx-20261229T145000-0002-draw_no_bet",
+      "market_type": "draw_no_bet",
+      "specifiers": {},
+      "market_status": "settled"
+    }
+  ]
+}

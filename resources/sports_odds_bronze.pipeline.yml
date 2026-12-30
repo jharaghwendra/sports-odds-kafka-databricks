@@ -19,12 +19,6 @@ resources:
         - glob:
             include: ../src/pipelines/bronze/**
 
-      # Bronze is the only durable copy of the Kafka data (Kafka keeps 7 days). It holds the Confluent records of
-      # Phase 3 (kafka_cluster null) and the Aiven records read by the 'kafka_aiven' flow (DD-17).
-      # So the bundle must never delete this pipeline: 'bundle destroy' and any change that needs a re-create
-      # are refused.
-      lifecycle:
-        prevent_destroy: true
 
       # Read in the pipeline code with spark.conf.get("sports....").
       configuration:

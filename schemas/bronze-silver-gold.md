@@ -3,6 +3,11 @@
 Table-level specification for the lakehouse. The reasoning behind each choice is in
 [`../docs/design-decisions.md`](../docs/design-decisions.md) (referenced as DD-nn below).
 
+> **Contract 2.0 in progress (Phase 8).** The sections below describe the tables of Phases 3 to 7 (contract 1.0,
+> Lakeflow pipelines). They were removed for the fresh start (DD-23) and are rebuilt on contract 2.0 with
+> Structured Streaming jobs (DD-24). The planned tables are listed in
+> [Planned: contract 2.0 tables](#planned-contract-20-tables-phase-8).
+
 **Conventions**
 
 - Fully qualified names: `<catalog>.<schema>.<table>`. The catalog is `sports_odds_dev` or `sports_odds_prod`
@@ -344,3 +349,77 @@ replaces its own earlier rows. Implementation: [`../src/dq/dq_checks.sql`](../sr
 | `gold_quality_window_reconciles` | Every `pipeline_quality_metrics` window: input = valid + duplicates + quarantined. |
 | `gold_partition_progress_complete` | `records_ingested = latest_offset + 1` for every partition. |
 | `dq_force_failure` | Only when the Job parameter `dq_force_failure = true`: always fails, to test the alert. |
+
+---
+
+## Planned: contract 2.0 tables (Phase 8)
+
+Contracts: [`livegame-event.v2.schema.json`](livegame-event.v2.schema.json),
+[`liveodds-event.v2.schema.json`](liveodds-event.v2.schema.json), examples in [`examples/v2/`](examples/v2/)
+(DD-21). Grain, key and source are fixed here. Column lists are written into this file in Phase 8c (Silver)
+and 8d (Gold), when the tables are built. Every table is built by a Structured Streaming job (DD-24) and starts
+empty (DD-23). Bronze keeps its columns.
+
+```text
+bronze.sports_events ──┬──► silver.match_events ──┬──► silver.match_state ──┬──► gold.live_fixture_current
+   (2.0 records)       │                         │  (merged, DD-22)       ├──► gold.live_fixture_history
+                       │                         │                        └──► gold.match_team_stats
+                       │                         ├──► silver.match_incidents ──► gold.live_match_incidents
+                       │                         │   (upsert + soft delete)
+                       │                         ├──► silver.match_lineups ────► gold.dim_player
+                       │                         └──► silver.fixture_list ─────► gold.feed_coverage
+                       ├──► silver.odds_change_outcomes ──► silver.odds_market_state ──┬──► gold.live_odds_current
+                       │                                     (merged, DD-22)           ├──► gold.bookmaker_live_metrics
+                       ├──► silver.bet_stops ──────────────────────────────────────────┴──► gold.market_availability
+                       ├──► silver.bet_settlement_outcomes ──┬──► gold.settlement_results
+                       ├──► silver.bet_settlement_rollbacks ─┤
+                       ├──► silver.bet_cancels ──────────────┴──► gold.bet_cancellations
+                       ├──► silver.producer_status ──────────────► gold.producer_availability
+                       └──► silver.sports_events_quarantine
+```
+
+### Silver (Phase 8c)
+
+| Table | Grain | Key | Source and notes |
+|---|---|---|---|
+| `silver.match_events` | One valid live-game message (match list, lineup, full update page, delta, correction, match stop) | `event_id` | Live-game topic, 2.0. Dedup as DD-06. The header flattened into columns; changed totals kept per field group. |
+| `silver.match_state` | Complete match state after one accepted `match_update` | `(fixture_id, producer_sequence)` | Merge of `match_events` (DD-22), pages of a full update joined. Every field group plus the sequence it came from: the header (stage, clock, bet status, scout connection, coverage level, status and source, expected latency, VAR), match info (teams, abbreviations, weather, pitch, attendance, kick-off team), score, period scores, penalty score, and one group per statistic (deep ones NULL for `basic` coverage). |
+| `silver.match_incidents` | One incident | `incident_id` | Merge of `match_events` (DD-22): inserted from a delta, corrected by a `delta_update` (player, goal type, assist), soft-deleted by a `delta_update` or by a newer full update that no longer lists it (`is_deleted`, `deleted_at`). Keeps `match_clock`, `recorded_at` and the arrival time, so late entries are visible, the pitch position (`position_x`, `position_y`), and the type-specific fields (`player_id`, `goal_type`, `assist_player_id`, `penalty_reason`, `player_out_id` / `player_in_id`, `var_subject`, `var_outcome`, `reviewed_incident_id`). |
+| `silver.match_lineups` | One player of one fixture | `(fixture_id, player_id)` | `lineup` messages: team side, name, shirt number, position, starter. |
+| `silver.fixture_list` | One fixture | `fixture_id` | `match_list` entries (teams, competition, scheduled start, coverage level), closed by its `match_stop` (`stop_reason`, `stopped_at`). |
+| `silver.odds_change_outcomes` | One outcome (or one market without outcomes) of one `odds_change` | `(event_id, market_id, outcome_id)` | Odds topic, 2.0. Producer, market status, main line, `total` line as a decimal, price, probability, `active`; the `match_status` flattened (event status, score, clock, cards, corners); `betstop_reason`, `betting_status`, expected totals and supremacy. |
+| `silver.odds_market_state` | One market | `market_id` | Merge of `odds_change_outcomes` (DD-22): the latest status, main line and outcome prices per market and the producer and sequence they came from. A full set replaces every market of the fixture. |
+| `silver.bet_stops` | One `bet_stop` | `event_id` | Odds topic, 2.0. Producer, market status (`suspended` / `deactivated`), reason: the one in the message, or the `betstop_reason` of the next `odds_change` of the fixture (with a flag that it came later). |
+| `silver.bet_settlement_outcomes` | One outcome of one settled market | `(event_id, outcome_id)` | Odds topic, 2.0. Result, void factor and reason, settlement scope, `certainty`. A `confirmed` row supersedes the `live` one of the same market; a rolled-back market is marked. |
+| `silver.bet_settlement_rollbacks` | One market of one rollback | `(event_id, market_id)` | `bet_settlement_rollback` messages. |
+| `silver.bet_cancels` | One market of one cancel or cancel rollback | `(event_id, market_id)` | `bet_cancel` and `bet_cancel_rollback`: void reason, the `start_time` / `end_time` window (NULL for the whole market), and whether it is a rollback. |
+| `silver.producer_status` | One `alive` or `snapshot_complete` | `event_id` | Producer, `subscribed`, recovery ID; gaps longer than 10 s between `alive` messages mark an outage. |
+| `silver.fixture_changes` | One `fixture_change` | `event_id` | Change type (`new`, `start_time`) and the new start time. |
+| `silver.sports_events_quarantine` | One rejected record | — | As today, with new reason codes for 2.0 (unknown message or feed type, header, stage, totals, market or outcome rules), defined in DD-05 in Phase 8c. |
+
+### Gold, wave 1 (Phase 8d)
+
+| Table | Grain | Key | For |
+|---|---|---|---|
+| `gold.live_fixture_current` | Fixture | `fixture_id` | Live board: stage, minute, score, half-time score, cards, corners (SCD 1). |
+| `gold.live_fixture_history` | Version of a fixture's state | `(fixture_id, __START_AT)` | Match timeline (SCD 2). A new version when stage, score, cards or corners change. |
+| `gold.live_match_incidents` | One incident | `incident_id` | Goals (with type and assist), cards, corners, penalties, shootout kicks, substitutions, VAR reviews and, for deep matches, shots with their pitch position, with match clock, team and player, from `silver.match_incidents`; deleted ones (VAR, mistakes) flagged, not counted. |
+| `gold.dim_player` | Player | `player_id` | Name, team, position, shirt number, from `silver.match_lineups` (squads are stable per team). |
+| `gold.match_team_stats` | Fixture and team | `(fixture_id, side)` | Cards, corners and penalties for every fixture; for deep coverage also attacks, dangerous attacks, shots on, off target and blocked, saves, free kicks, goal kicks, throw-ins, offsides, injuries, possession. Basic-coverage fixtures have NULL deep stats, not 0. |
+| `gold.feed_coverage` | Fixture | `fixture_id` | Coverage level and source (venue / TV), expected latency, VAR, confirmed before kick-off or not, late kick-off, scout disconnects and their minutes, stop reason. |
+| `gold.live_odds_current` | Outcome of a market | `(fixture_id, market_id, outcome_id)` | Current price board with market status (SCD 1). |
+| `gold.market_availability` | Market and suspension interval | `(fixture_id, market_id, suspended_from)` | Time suspended vs open, reason (including penalty, VAR review and the interruption reason), time to reopen after a goal. |
+| `gold.settlement_results` | Settled outcome | `(fixture_id, market_id, outcome_id)` | Won / lost / void factor, live and confirmed result and the delay to each, early (`market_decided`) settlements, rollbacks, void rate. |
+| `gold.bet_cancellations` | Cancelled market and window | `(fixture_id, market_id, start_time)` | Bets cancelled for wrong prices or a late goal, net of cancel rollbacks, and the minutes the window covers. |
+| `gold.producer_availability` | Producer outage | `(producer, down_from)` | Outages seen from missing `alive`, their length, and the time to `snapshot_complete`. |
+| `gold.bookmaker_live_metrics` | 5-minute window, sport, competition, market type | window + dimensions | Activity and margin per market type. |
+| `gold.pipeline_quality_metrics`, `gold.kafka_partition_progress` | As today | As today | Feed health, now also per message type. |
+
+### Gold, wave 2 (later phase)
+
+`gold.odds_movement` (opening, closing, minimum and maximum price per outcome, pre-match drift),
+`gold.settlement_reconciliation` (provider result vs the result from the final score, live vs confirmed),
+`gold.bettable_minutes` (minutes each market was open per match), `gold.daily_match_kpis` (matches, goals, void rate,
+suspension share), `gold.var_kpis` (reviews and overturn rate per subject and competition), `gold.player_stats`
+(goals, assists, cards per player), `gold.shot_map` (shots and goals by pitch zone, deep matches),
+`gold.attack_pressure` (attacks and dangerous attacks per team and 5-minute window, deep matches).

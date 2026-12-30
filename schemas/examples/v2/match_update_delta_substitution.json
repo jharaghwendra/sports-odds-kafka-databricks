@@ -1,0 +1,32 @@
+{
+  "event_id": "87bb0f08-b5e0-4d81-a723-ea4f34d2c864",
+  "event_type": "livegame",
+  "message_type": "match_update",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0002",
+  "provider_event_time": "2026-12-29T16:08:46.000Z",
+  "producer_sequence": 342,
+  "feed_type": "delta",
+  "header": {
+    "stage": "second_half",
+    "match_clock": {"match_time": "45:01", "match_minute": 45, "stoppage_minute": 0, "running": true},
+    "bet_status": "open",
+    "scout_connected": true,
+    "coverage_level": "basic",
+    "coverage_status": "confirmed",
+    "covered_from": "venue",
+    "expected_latency": "low",
+    "var_available": true
+  },
+  "incidents": [
+    {
+      "incident_id": "fx-20261229T145000-0002-inc-0010",
+      "incident_type": "substitution",
+      "side": "away",
+      "match_clock": "45:01",
+      "recorded_at": "2026-12-29T16:08:46.000Z",
+      "player_out": {"player_id": "pl-04-02", "name": "Ben Brandt", "shirt_number": 2},
+      "player_in": {"player_id": "pl-04-26", "name": "Noah Okafor", "shirt_number": 26}
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "event_id": "15eca0fd-9db8-4bb2-806d-9f08f06209b1",
+  "event_type": "livegame",
+  "message_type": "match_update",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0004",
+  "provider_event_time": "2026-12-29T15:00:42.000Z",
+  "producer_sequence": 16,
+  "feed_type": "delta",
+  "header": {
+    "stage": "first_half",
+    "match_clock": {"match_time": "0:42", "match_minute": 0, "stoppage_minute": 0, "running": true},
+    "bet_status": "open",
+    "scout_connected": true,
+    "coverage_level": "deep",
+    "coverage_status": "confirmed",
+    "covered_from": "venue",
+    "expected_latency": "low",
+    "var_available": true
+  },
+  "incidents": [
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0003",
+      "incident_type": "dangerous_attack",
+      "side": "home",
+      "match_clock": "0:42",
+      "recorded_at": "2026-12-29T15:00:42.000Z"
+    },
+    {
+      "incident_id": "fx-20261229T145000-0004-inc-0004",
+      "incident_type": "shot_on_target",
+      "side": "away",
+      "match_clock": "0:42",
+      "recorded_at": "2026-12-29T15:00:42.000Z",
+      "position": {"x": 25, "y": 54}
+    }
+  ],
+  "stats": {
+    "dangerous_attacks": {"home": 2, "away": 0},
+    "shots_on_target": {"home": 0, "away": 1},
+    "goalkeeper_saves": {"home": 1, "away": 0}
+  }
+}

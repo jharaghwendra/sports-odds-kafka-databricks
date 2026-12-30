@@ -1,0 +1,340 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Synthetic live-odds message, schema version 2.0",
+  "description": "Topic sports.liveodds.v1, shaped like a live odds feed. Two producers (prematch before kick-off, live from kick-off) send odds_change (the markets that changed, with the match status), bet_stop, bet_settlement (live, then confirmed), bet_settlement_rollback, bet_cancel, bet_cancel_rollback and fixture_change; each producer also sends alive every 10 seconds and snapshot_complete after a recovery. See docs/design-decisions.md DD-21.",
+  "type": "object",
+  "allOf": [{"$ref": "#/$defs/envelope"}],
+  "oneOf": [
+    {"$ref": "#/$defs/odds_change"},
+    {"$ref": "#/$defs/bet_stop"},
+    {"$ref": "#/$defs/bet_settlement"},
+    {"$ref": "#/$defs/bet_settlement_rollback"},
+    {"$ref": "#/$defs/bet_cancel"},
+    {"$ref": "#/$defs/bet_cancel_rollback"},
+    {"$ref": "#/$defs/fixture_change"},
+    {"$ref": "#/$defs/alive"},
+    {"$ref": "#/$defs/snapshot_complete"}
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "envelope": {
+      "type": "object",
+      "required": ["event_id", "event_type", "message_type", "schema_version", "provider_event_time", "producer_sequence", "producer"],
+      "properties": {
+        "event_id": {"type": "string", "minLength": 1},
+        "event_type": {"const": "liveodds"},
+        "message_type": {
+          "enum": [
+            "odds_change", "bet_stop", "bet_settlement", "bet_settlement_rollback",
+            "bet_cancel", "bet_cancel_rollback", "fixture_change", "alive", "snapshot_complete"
+          ]
+        },
+        "schema_version": {"const": "2.0"},
+        "fixture_id": {"type": "string", "minLength": 1, "description": "Every message type except alive and snapshot_complete, which are about a producer."},
+        "provider_event_time": {"type": "string", "format": "date-time"},
+        "producer_sequence": {"type": "integer", "minimum": 1, "description": "Per fixture, across both topics. alive and snapshot_complete count per producer."},
+        "producer": {"$ref": "#/$defs/producer"}
+      }
+    },
+    "producer": {
+      "description": "Who sent the message. prematch prices before kick-off and confirms results after the match; live prices from kick-off. Only one producer prices a fixture at a time.",
+      "enum": ["prematch", "live"]
+    },
+    "count": {"type": "integer", "minimum": 0},
+    "home_away": {
+      "type": "object",
+      "required": ["home", "away"],
+      "properties": {
+        "home": {"$ref": "#/$defs/count"},
+        "away": {"$ref": "#/$defs/count"}
+      },
+      "additionalProperties": false
+    },
+    "stage": {
+      "enum": [
+        "not_started", "delayed", "first_half", "half_time", "second_half",
+        "awaiting_extra_time", "extra_time_first_half", "extra_time_half_time", "extra_time_second_half",
+        "awaiting_penalties", "penalties",
+        "ended", "ended_after_extra_time", "ended_after_penalties",
+        "interrupted", "abandoned"
+      ]
+    },
+    "bet_stop_reason": {
+      "description": "possible_goal: a dangerous attack, often without a goal. penalty: a penalty was awarded during play. feed_health: the data cannot be trusted right now (the scout is offline); not about the match itself.",
+      "enum": ["possible_goal", "goal", "red_card", "penalty", "var_review", "penalty_shootout", "match_interrupted", "feed_health"]
+    },
+    "clock_text": {"type": "string", "pattern": "^[0-9]{1,3}:[0-5][0-9]$"},
+    "match_status": {
+      "description": "The match as the odds producer sees it when it sends the prices.",
+      "type": "object",
+      "required": ["event_status", "stage", "reporting", "score", "period_scores"],
+      "properties": {
+        "event_status": {
+          "description": "not_started before kick-off, live from kick-off to the final whistle, ended after it, abandoned, closed once the results are confirmed.",
+          "enum": ["not_started", "live", "ended", "abandoned", "closed"]
+        },
+        "stage": {"$ref": "#/$defs/stage"},
+        "reporting": {"type": "boolean", "description": "True while the scout reports the match live."},
+        "score": {"$ref": "#/$defs/home_away"},
+        "period_scores": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["period", "period_type", "home", "away"],
+            "properties": {
+              "period": {"type": "integer", "minimum": 1, "maximum": 5},
+              "period_type": {"description": "regular_period: the halves (1, 2). overtime: extra time (3, 4). penalties: the shootout (5).", "enum": ["regular_period", "overtime", "penalties"]},
+              "home": {"$ref": "#/$defs/count"},
+              "away": {"$ref": "#/$defs/count"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "clock": {
+          "description": "While a period is on. match_time stops at the end of the period (45:00); the time beyond it is stoppage_time.",
+          "type": "object",
+          "required": ["match_time"],
+          "properties": {
+            "match_time": {"$ref": "#/$defs/clock_text"},
+            "remaining_time_in_period": {"$ref": "#/$defs/clock_text"},
+            "stoppage_time": {"$ref": "#/$defs/clock_text"},
+            "stoppage_time_announced": {"type": "integer", "minimum": 0, "description": "Added minutes announced for the period."}
+          },
+          "additionalProperties": false
+        },
+        "statistics": {
+          "description": "From kick-off. red_cards counts straight red cards; a second yellow is a yellow_red_card.",
+          "type": "object",
+          "required": ["yellow_cards", "red_cards", "yellow_red_cards", "corners"],
+          "properties": {
+            "yellow_cards": {"$ref": "#/$defs/home_away"},
+            "red_cards": {"$ref": "#/$defs/home_away"},
+            "yellow_red_cards": {"$ref": "#/$defs/home_away"},
+            "corners": {"$ref": "#/$defs/home_away"}
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "market_type": {
+      "description": "Every market except to_qualify settles on the result after 90 minutes plus stoppage time; extra time and penalties do not count. to_qualify (knockout matches only) settles on who goes through, after extra time and penalties if needed.",
+      "enum": ["1x2", "double_chance", "draw_no_bet", "total", "both_teams_score", "ht_1x2", "ht_total", "to_qualify"]
+    },
+    "outcome": {
+      "enum": ["home", "draw", "away", "home_draw", "home_away", "draw_away", "over", "under", "yes", "no"]
+    },
+    "specifiers": {
+      "description": "Market parameters. Line markets (total, ht_total) carry the goal line, e.g. {\"total\": \"2.5\"}; other markets an empty object.",
+      "type": "object",
+      "properties": {
+        "total": {"type": "string", "pattern": "^[0-9]+\\.5$"}
+      },
+      "additionalProperties": false
+    },
+    "market_identity": {
+      "type": "object",
+      "required": ["market_id", "market_type", "specifiers"],
+      "properties": {
+        "market_id": {"type": "string", "minLength": 1},
+        "market_type": {"$ref": "#/$defs/market_type"},
+        "specifiers": {"$ref": "#/$defs/specifiers"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"market_type": {"enum": ["total", "ht_total"]}}},
+          "then": {"properties": {"specifiers": {"required": ["total"]}}},
+          "else": {"properties": {"specifiers": {"maxProperties": 0}}}
+        }
+      ]
+    },
+    "market_reference": {
+      "description": "A market named by its identity only, e.g. in a cancel or a rollback.",
+      "type": "object",
+      "allOf": [{"$ref": "#/$defs/market_identity"}],
+      "unevaluatedProperties": false
+    },
+    "market_references": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/market_reference"}},
+    "offered_market": {
+      "description": "active: can be bet on. suspended: shown, no bets for now. deactivated: not offered (decided, or its period is over). handed_over: the prematch producer passes the market to the live producer. settled: its result was sent. cancelled: every bet on it is cancelled. Only active and suspended markets carry outcomes.",
+      "type": "object",
+      "allOf": [
+        {"$ref": "#/$defs/market_identity"},
+        {
+          "if": {"properties": {"market_status": {"enum": ["active", "suspended"]}}},
+          "then": {"required": ["outcomes"]},
+          "else": {"not": {"required": ["outcomes"]}}
+        },
+        {
+          "if": {"properties": {"market_type": {"const": "total"}}},
+          "else": {"not": {"required": ["is_main_line"]}}
+        }
+      ],
+      "required": ["market_status"],
+      "properties": {
+        "market_status": {"enum": ["active", "suspended", "deactivated", "handed_over", "settled", "cancelled"]},
+        "is_main_line": {"type": "boolean", "description": "total markets: true for the most balanced line (over closest to evens)."},
+        "outcomes": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": ["outcome_id", "outcome", "price", "probability", "active"],
+            "properties": {
+              "outcome_id": {"type": "string", "minLength": 1},
+              "outcome": {"$ref": "#/$defs/outcome"},
+              "price": {"type": "number", "exclusiveMinimum": 1},
+              "probability": {"type": "number", "minimum": 0, "maximum": 1, "description": "The model's chance, without the margin."},
+              "active": {"type": "boolean", "description": "False when the outcome is too unlikely to be priced."}
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "odds_change": {
+      "description": "The markets whose price or status changed (the full set at kick-off, after a reopen and in a recovery), with the match status. Can carry no markets: then only the status changed.",
+      "type": "object",
+      "required": ["fixture_id", "match_status", "markets"],
+      "properties": {
+        "message_type": {"const": "odds_change"},
+        "match_status": {"$ref": "#/$defs/match_status"},
+        "betstop_reason": {"$ref": "#/$defs/bet_stop_reason", "description": "Sent while bets are stopped, when the bet_stop came without a reason."},
+        "betting_status": {"$ref": "#/$defs/bet_stop_reason", "description": "Markets are open again, but the last bet stop (this reason) was only moments ago."},
+        "expected_totals": {"type": "number", "minimum": 0, "description": "prematch only: expected goals in the match."},
+        "expected_supremacy": {"type": "number", "description": "prematch only: expected goal difference, home minus away."},
+        "markets": {"type": "array", "items": {"$ref": "#/$defs/offered_market"}}
+      },
+      "dependentRequired": {"expected_totals": ["expected_supremacy"], "expected_supremacy": ["expected_totals"]},
+      "if": {"properties": {"producer": {"const": "live"}}},
+      "then": {"not": {"anyOf": [{"required": ["expected_totals"]}, {"required": ["expected_supremacy"]}]}}
+    },
+    "bet_stop": {
+      "description": "Stop bets on all markets now. The reason is often sent later, as betstop_reason on an odds_change. Only active markets move; deactivated, settled and cancelled ones stay as they are.",
+      "type": "object",
+      "required": ["fixture_id", "market_group"],
+      "properties": {
+        "message_type": {"const": "bet_stop"},
+        "reason": {"$ref": "#/$defs/bet_stop_reason"},
+        "market_group": {"const": "all"},
+        "market_status": {"description": "What the markets become; absent means suspended.", "enum": ["suspended", "deactivated"]}
+      }
+    },
+    "settled_market": {
+      "type": "object",
+      "allOf": [
+        {"$ref": "#/$defs/market_identity"},
+        {
+          "if": {"properties": {"outcomes": {"contains": {"required": ["void_factor"]}}}},
+          "then": {"required": ["void_reason"]},
+          "else": {"not": {"required": ["void_reason"]}}
+        }
+      ],
+      "required": ["outcomes"],
+      "properties": {
+        "void_reason": {"description": "Why stakes are returned: draw (draw no bet on a draw), event_abandoned.", "enum": ["draw", "event_abandoned"]},
+        "outcomes": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": ["outcome_id", "outcome", "result"],
+            "properties": {
+              "outcome_id": {"type": "string", "minLength": 1},
+              "outcome": {"$ref": "#/$defs/outcome"},
+              "result": {"enum": ["won", "lost"]},
+              "void_factor": {"description": "Share of the stake returned: 1.0 all of it, 0.5 half.", "enum": [0.5, 1.0]}
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "bet_settlement": {
+      "description": "Results per outcome. certainty live: right after the result is known, from the scout's data. confirmed: after the match, from the official result; normally the same results.",
+      "type": "object",
+      "required": ["fixture_id", "settlement_scope", "certainty", "markets"],
+      "properties": {
+        "message_type": {"const": "bet_settlement"},
+        "settlement_scope": {
+          "description": "market_decided: a market whose result is certain before the end, e.g. over 1.5 after the second goal.",
+          "enum": ["market_decided", "half_time", "full_time", "after_extra_time", "after_penalties", "abandoned"]
+        },
+        "certainty": {"enum": ["live", "confirmed"]},
+        "markets": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/settled_market"}}
+      }
+    },
+    "bet_settlement_rollback": {
+      "description": "A settlement was wrong (e.g. the goal that decided a market was cancelled by VAR): the markets are open again and settled later.",
+      "type": "object",
+      "required": ["fixture_id", "markets"],
+      "properties": {
+        "message_type": {"const": "bet_settlement_rollback"},
+        "markets": {"$ref": "#/$defs/market_references"}
+      }
+    },
+    "time_window": {
+      "description": "start_time and end_time come together; without them the whole match is meant.",
+      "dependentRequired": {"start_time": ["end_time"], "end_time": ["start_time"]},
+      "properties": {
+        "start_time": {"type": "string", "format": "date-time"},
+        "end_time": {"type": "string", "format": "date-time"}
+      }
+    },
+    "bet_cancel": {
+      "description": "Bets on these markets, placed in the time window, are cancelled and refunded because of an error. It does not change a market's status; only odds_change does.",
+      "type": "object",
+      "allOf": [{"$ref": "#/$defs/time_window"}],
+      "required": ["fixture_id", "markets", "void_reason"],
+      "properties": {
+        "message_type": {"const": "bet_cancel"},
+        "void_reason": {"description": "incorrect_odds: wrong prices were offered. goal_entered_late: bets were taken after a goal, before its bet stop.", "enum": ["incorrect_odds", "goal_entered_late"]},
+        "markets": {"$ref": "#/$defs/market_references"}
+      }
+    },
+    "bet_cancel_rollback": {
+      "description": "A bet_cancel (with the same markets and time window) is undone.",
+      "type": "object",
+      "allOf": [{"$ref": "#/$defs/time_window"}],
+      "required": ["fixture_id", "markets"],
+      "properties": {
+        "message_type": {"const": "bet_cancel_rollback"},
+        "markets": {"$ref": "#/$defs/market_references"}
+      }
+    },
+    "fixture_change": {
+      "description": "new: the fixture is added to the feed. start_time: the kick-off time changed (a late kick-off).",
+      "type": "object",
+      "required": ["fixture_id", "change_type", "start_time"],
+      "properties": {
+        "message_type": {"const": "fixture_change"},
+        "change_type": {"enum": ["new", "start_time"]},
+        "start_time": {"type": "string", "format": "date-time"}
+      }
+    },
+    "alive": {
+      "description": "Every 10 seconds per producer. No alive for longer means the producer is down: treat its markets as stopped. subscribed false: the producer is back after an outage, a recovery follows.",
+      "type": "object",
+      "required": ["subscribed"],
+      "properties": {
+        "message_type": {"const": "alive"},
+        "subscribed": {"type": "boolean"}
+      },
+      "not": {"required": ["fixture_id"]}
+    },
+    "snapshot_complete": {
+      "description": "Every recovery odds_change of the outage is sent; markets may reopen now.",
+      "type": "object",
+      "required": ["recovery_id"],
+      "properties": {
+        "message_type": {"const": "snapshot_complete"},
+        "recovery_id": {"type": "integer", "minimum": 1}
+      },
+      "not": {"required": ["fixture_id"]}
+    }
+  }
+}

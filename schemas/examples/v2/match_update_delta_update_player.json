@@ -1,0 +1,34 @@
+{
+  "event_id": "9db11304-11e4-405c-94ff-435864d8d3d8",
+  "event_type": "livegame",
+  "message_type": "match_update",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0003",
+  "provider_event_time": "2026-12-29T15:17:00.001Z",
+  "producer_sequence": 132,
+  "feed_type": "delta_update",
+  "header": {
+    "stage": "first_half",
+    "match_clock": {"match_time": "11:18", "match_minute": 11, "stoppage_minute": 0, "running": true},
+    "bet_status": "open",
+    "scout_connected": true,
+    "coverage_level": "deep",
+    "coverage_status": "confirmed",
+    "covered_from": "venue",
+    "expected_latency": "low",
+    "var_available": true
+  },
+  "incidents": [
+    {
+      "incident_id": "fx-20261229T145000-0003-inc-0046",
+      "incident_type": "goal",
+      "side": "home",
+      "match_clock": "10:06",
+      "recorded_at": "2026-12-29T15:15:48.000Z",
+      "position": {"x": 83, "y": 57},
+      "player": {"player_id": "pl-05-09", "name": "Luca Keller", "shirt_number": 9},
+      "goal_type": "header",
+      "assist": {"player_id": "pl-05-10", "name": "Tom Marsh", "shirt_number": 10}
+    }
+  ]
+}

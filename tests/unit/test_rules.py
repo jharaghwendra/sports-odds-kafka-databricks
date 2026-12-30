@@ -1,19 +1,18 @@
-"""Silver validation rules (src/lakehouse/rules.py): reason codes, fault mapping and the generated SQL.
+"""Silver validation rules (src/lakehouse/rules.py): reason codes and the generated SQL.
 
-The SQL itself runs on Databricks; these tests check that the right rules exist, in the right order,
-and that every fault the producer can inject has a rule that catches it.
+The SQL itself runs on Databricks; these tests check that the right rules exist and in the right order.
+These are the contract 1.0 rules; they are replaced in Phase 8c. The check that every producer fault has a
+rule was removed in Phase 8b, because the producer now sends contract 2.0.
 """
 
 import pytest
 
 from lakehouse.rules import (
-    PRODUCER_FAULT_REASONS,
     REASON_CODES,
     missing_required_field_condition,
     quarantine_reasons_sql,
     rules_for,
 )
-from producer.faults import COMMON_INVALID_FAULTS, LIVEGAME_INVALID_FAULTS, LIVEODDS_INVALID_FAULTS
 
 
 def reason_codes_of(event_type: str) -> list:
@@ -58,18 +57,6 @@ def test_liveodds_has_price_rule_and_no_game_rules():
     assert "invalid_price" in codes
     assert "invalid_status" not in codes
     assert "negative_clock" not in codes
-
-
-def test_every_producer_fault_maps_to_a_rule_of_its_event_type():
-    faults_by_type = {
-        "livegame": list(COMMON_INVALID_FAULTS) + list(LIVEGAME_INVALID_FAULTS),
-        "liveodds": list(COMMON_INVALID_FAULTS) + list(LIVEODDS_INVALID_FAULTS),
-    }
-    for event_type, faults in faults_by_type.items():
-        codes = reason_codes_of(event_type)
-        for fault in faults:
-            assert fault in PRODUCER_FAULT_REASONS, fault
-            assert PRODUCER_FAULT_REASONS[fault] in codes, fault + " on " + event_type
 
 
 def test_unknown_event_type_rule_checks_the_expected_type():

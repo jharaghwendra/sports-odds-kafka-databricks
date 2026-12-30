@@ -25,6 +25,11 @@ from these decisions is in [`../schemas/bronze-silver-gold.md`](../schemas/bronz
 | [DD-18](#dd-18-unique-fixture-ids-and-gold-scope) | Fixture IDs unique per producer run; Gold covers only those fixtures | Accepted |
 | [DD-19](#dd-19-data-quality-checks-as-a-job-task) | Data-quality checks as a SQL task: record every result, fail the run, no retry | Accepted |
 | [DD-20](#dd-20-dashboard-as-code) | One AI/BI dashboard, built in the UI, imported and bound into the bundle | Accepted |
+| [DD-21](#dd-21-feed-contract-version-20) | Feed contract 2.0: match list, full and delta match updates with a header, match stop; odds, bet stops and settlements | Accepted; built in Phase 8 |
+| [DD-22](#dd-22-match-updates-are-merged-in-silver) | Full updates and deltas are merged into complete match states in Silver | Accepted; built in Phase 8c |
+| [DD-23](#dd-23-fresh-start-for-contract-20) | Fresh start for contract 2.0: all tables and both topics emptied, no version 1.0 data kept | Accepted; done 2026-12-29 |
+| [DD-24](#dd-24-spark-structured-streaming-instead-of-lakeflow-pipelines) | Spark Structured Streaming jobs instead of Lakeflow pipelines | Accepted; built in Phase 8 |
+| [DD-25](#dd-25-the-producer-plays-matches-second-by-second-and-paces-sending-with---speed) | The producer plays matches second by second (extra time, penalties, scenarios) and paces sending with `--speed` | Accepted; built in Phase 8b |
 
 ---
 
@@ -170,6 +175,7 @@ selection is suspended. No contract version change needed.
 
 **Consequences.** Corners are a candidate for a future backward-compatible contract change (`schema_version`
 `1.1`, optional fields), which would also demonstrate schema evolution.
+Contract 2.0 (DD-21) adds corners, together with cards, as contract fields.
 
 ## DD-10: Odds metrics use a fixture dimension
 
@@ -417,3 +423,398 @@ dashboard file (`.lvdash.json`) is large and its format is not meant to be writt
 - Observed while building it: the closing prices (winner 1.01, losers 500) make the closing margin slightly
   negative, and the simulator's draw price does not converge at full time. Gold shows what the feed sent;
   the draw pricing is a producer follow-up.
+
+## DD-21: Feed contract version 2.0
+
+**Context.** In a typical bookmaker setup, an in-house feed-handler service consumes a sports data provider. It
+writes the operational database, which match administration, wintip setting and settlement work on, and it
+publishes the processed match and odds data to internal Kafka topics. The data platform reads those topics to
+build the warehouse for BI and reporting. Contract 1.0 did not look like such a feed: one flat event per message,
+a status without match stages, no cards or corners, a single market, and no bet stops or settlements. Questions
+the trading desk asks (how long were markets suspended after a goal? how quickly were markets settled? how many
+were void?) could not be answered.
+
+**Decision.** The producer stands in for the feed handler's Kafka output. The message types follow the
+publicly documented pattern of provider odds feeds (odds change, bet stop, bet settlement, match status),
+with **synthetic data and our own generic names**: no provider payloads and no internal contracts of any
+company.
+- **Topics stay the same** (`sports.livegame.v1`, `sports.liveodds.v1`). The topic name is the channel, and
+  `schema_version` (`2.0`) is the contract version. `event_type` (`livegame` / `liveodds`) stays; the new field
+  `message_type` names the message within the topic.
+- **Envelope** on every message: `event_id`, `event_type`, `message_type`, `schema_version`, `fixture_id`,
+  `provider_event_time`, `producer_sequence`. The Kafka key stays `fixture_id`, and `producer_sequence` keeps
+  its meaning (DD-15): +1 for every message of a fixture, across both topics. The one exception is the
+  `match_list`, which lists several fixtures: it has no `fixture_id`, its Kafka key is `match_list` and its
+  sequence is its own.
+- **Live-game topic**, shaped like a live match-data feed. Four message types:
+
+  | `message_type` | Carries | Sent |
+  |---|---|---|
+  | `match_list` | The matches the feed covers: per fixture `fixture_id`, teams, competition, scheduled start and `coverage_level` | Once, before the first match |
+  | `lineup` | Both squads: per player `player_id`, `name`, `shirt_number`, `position` (`goalkeeper`, `defender`, `midfielder`, `forward`) and `starter` (true for the starting eleven, false for a substitute) | Once, right after the pre-match full update |
+  | `match_update` | The match itself, in three variants (`feed_type`, below). Every one carries the **header** | Before, during and after the match |
+  | `match_stop` | `stop_reason` (`ended`, `abandoned`): the feed stops covering the match | Last message of a match, after its last settlement |
+
+  The three variants of `match_update`:
+
+  | `feed_type` | Carries | Sent |
+  |---|---|---|
+  | `full` | The **whole** match state: header, `match_info` (teams and their three-letter abbreviations, country, competition, `knockout`, scheduled start, `weather`, `pitch_condition`, and from kick-off `attendance` and `kick_off_side`), `score`, `period_scores`, `penalty_score` (once a shootout has started), every `stats` value the match covers, and `incidents`: every incident so far that was not deleted, with corrections applied. More than 200 incidents are split into **pages** (`page`, `page_count`); every page repeats the rest of the state | Before kick-off (`update_reason = pre_match`), at every stage change between periods (`stage_change`) and as a re-send (`recovery`: at any time, and after the scout reconnects) |
+  | `delta` | What happened in **one second**: the new `incidents` and the new totals they changed (`score` with `period_scores`, `penalty_score`, the changed `stats`). A delta with only the header is a clock tick (every minute), an added-time announcement or a stage change during play (interrupted and back) | During the match, whenever something changes |
+  | `delta_update` | Incidents sent earlier, **corrected** (`incidents`: the same incident with details added later, the `player`, and for a goal its `goal_type` and `assist`) or **deleted** (`deleted_incidents`, as they were), with the corrected totals for a deleted counted incident | After a correction, a mistake or a VAR overturn |
+
+- **The header** is the match as it is right now, on every `match_update`: `stage` (with `interruption_reason`
+  while interrupted: `water_break`, `injury`, `weather`, `crowd_trouble`, `technical`, `other`), `match_clock`
+  (`match_time` `54:12`, `match_minute`, `stoppage_minute`, `running`, and `added_minutes` once announced),
+  `bet_status` (`not_started`, `open`, `stopped`: live betting as the odds feed left it), `scout_connected`,
+  `coverage_level`, `coverage_status` (`unconfirmed` until the scout is confirmed, at kick-off at the latest),
+  `covered_from` (`venue` or `tv`), `expected_latency` (`low` to `very_high`) and `var_available`.
+- **Coverage level.** `basic` matches carry goals, cards, corners, penalties and the match flow (kick-offs,
+  substitutions, VAR). `deep` matches, covered from the venue, also carry attacks, dangerous attacks, ball safe,
+  shots (on and off target, blocked, woodwork), goalkeeper saves, free kicks, goal kicks, throw-ins, offsides,
+  injuries, possession, and a **pitch position** (`x`, `y`, 0 to 100) for goals, shots, free kicks, corners and
+  penalties awarded. A statistic that a match does not cover is **absent, never 0**, so Silver and Gold store
+  NULL for it: "no data" must not read as "no shots".
+- **Incidents.** Everything that happens on the pitch is an incident: `incident_id` (stable: the same when
+  re-sent, corrected or deleted), `incident_type`, `side`, `match_clock` (running match time `54:12`, through
+  stoppage time) and `recorded_at` (when it was entered at the source). Players are referred to by
+  `player_id`, `name` and `shirt_number`; the `player_id` joins the lineup.
+
+  | Incident type | Changes | Extra fields |
+  |---|---|---|
+  | `goal` | `score`, `period_scores`, `shots_on_target` | `goal_type` (`shot`, `header`, `free_kick`, `penalty`, `own_goal`) and `assist`, usually added by a correction; for an own goal `side` is the team it counts for and `player` is from the other team |
+  | `yellow_card` | `yellow_cards` | |
+  | `red_card`, `yellow_red_card` (a second yellow) | `red_cards`: both count as a red card | |
+  | `corner` | `corners` | |
+  | `penalty_awarded` | `penalties` | `penalty_reason` (`foul`, `handball`) |
+  | `penalty_missed` | `shots_off_target` | `player` (the taker) |
+  | `shootout_scored` | `penalty_score` | `player` (the taker) |
+  | `shootout_missed` | nothing | `player` (the taker) |
+  | `kick_off` | nothing | `side` is the team that kicks off the period |
+  | `substitution` | nothing | `player_out`, `player_in` |
+  | `var_review` | nothing | `var_subject` (`goal`, `penalty`, `red_card`), `reviewed_incident_id` |
+  | `var_decision` | nothing | `var_subject`, `var_outcome` (`confirmed`, `overturned`), `reviewed_incident_id` |
+  | deep only: `attack`, `dangerous_attack`, `shot_off_target`, `woodwork` (counts as off target), `shot_blocked`, `free_kick`, `goal_kick`, `throw_in`, `offside`, `injury` | the statistic of the same name | |
+  | deep only: `shot_on_target` | `shots_on_target`, and `goalkeeper_saves` of the other team | |
+  | deep only: `ball_safe` | nothing | |
+
+  A deletion is sent for a card entered by mistake and for whatever VAR overturns (a goal, a red card or an
+  awarded penalty): a `var_decision` first, then the `delta_update` with the deleted incident.
+- **Entry time vs. send time.** `recorded_at` is when the incident was entered; `provider_event_time` is when
+  the message was sent. They are normally equal. While the scout is offline (`scout_connected = false`) the
+  feed holds every update back and sends it on reconnect, so those messages arrive minutes after
+  `recorded_at`, with their original `match_clock`, followed by a recovery full update.
+  Stages: `not_started`, `delayed` (kick-off is late), `first_half`, `half_time`, `second_half`, `ended`,
+  `interrupted`, `abandoned`, and for a knockout match (`knockout = true`) that is level after 90 minutes:
+  `awaiting_extra_time`, `extra_time_first_half`, `extra_time_half_time`, `extra_time_second_half`,
+  `ended_after_extra_time`, and if still level `awaiting_penalties`, `penalties`, `ended_after_penalties`.
+  `period_scores` has periods 1 and 2 (the halves) and 3 and 4 (the halves of extra time); penalties are not a
+  period. `score` counts every goal of periods 1 to 4, never penalties. The clock shows 45:00 as minute 45 and
+  46:00 as 45+1 (`match_minute` 45, `stoppage_minute` 1); in extra time it runs from 90 to 120. A temporary
+  interruption is two header-only deltas, `interrupted` (with its reason) and back to the stage of the period;
+  the match clock does not move while play is interrupted. An abandoned match is interrupted first (reason
+  `weather`), then a full update with `abandoned` follows.
+- **Live-odds topic**, two producers and nine message types. Every message names its `producer`: `prematch`
+  prices the match before kick-off (and sends the confirmed settlements and fixture changes), `live` takes over
+  at kick-off. At the **handover** the prematch producer sends one `odds_change` with every market
+  `handed_over`; the live producer then sends the full set of markets.
+
+  | `message_type` | Carries |
+  |---|---|
+  | `odds_change` | Only the markets that changed since the last message (status, price, `active` or main line); the full set at the handover, at each period kick-off, when markets reopen and in a recovery. Always a `match_status` (see below). Optional `betstop_reason` (why the last `bet_stop` happened, when it came without one), `betting_status` (`started` within 15 s of a reopen) and, from the prematch producer only, `expected_totals` and `expected_supremacy` |
+  | `bet_stop` | Suspends every market of the fixture (`market_group = all`). The `reason` is optional: `possible_goal`, `goal`, `red_card`, `penalty`, `var_review`, `penalty_shootout`, `match_interrupted`, `feed_health` (scout offline; not about the match). Most in-play stops come without it, and the reason follows 4 to 10 s later on an `odds_change`. Optional `market_status`: `suspended` (default) or `deactivated` (abandoned match) |
+  | `bet_settlement` | Per market and outcome: `result` `won` or `lost`, with an optional `void_factor` (`0.5`, `1.0`) and a `void_reason` (`draw`, `event_abandoned`). `certainty`: `live` (from the live producer at the end of the period) or `confirmed` (from the prematch producer 5 to 15 minutes after the match). `settlement_scope`: `market_decided` (settled early: an over or "both teams score" that a goal has decided), `half_time`, `full_time`, `after_extra_time`, `after_penalties` or `abandoned` |
+  | `bet_settlement_rollback` | Takes back an earlier settlement of these markets (VAR cancelled the goal that decided them); the market is open again |
+  | `bet_cancel` | Voids the bets on these markets, with a `void_reason` (`incorrect_odds`, `goal_entered_late`) and optionally only those placed between `start_time` and `end_time` |
+  | `bet_cancel_rollback` | Takes back an earlier cancel (same markets and window) |
+  | `fixture_change` | `change_type` `new` (the fixture is offered) or `start_time` (kick-off moved), with the `start_time` |
+  | `alive` | Every 10 s per producer, `subscribed` true, or false at the first message after an outage. No `fixture_id`; Kafka key `producer-prematch` / `producer-live` |
+  | `snapshot_complete` | Closes a recovery: every fixture of the producer has been re-sent in full (`recovery_id`). No `fixture_id` |
+
+  Market status: `active`, `suspended`, `deactivated` (the period is over or the outcome is certain; no
+  outcomes), `handed_over`, `settled` and `cancelled`. Only `active` and `suspended` markets carry outcomes.
+  Each outcome has `outcome_id`, `price`, `probability` (4 decimals) and `active` (false above a price of 500).
+  On `total` markets `is_main_line` marks the line whose over chance is closest to 50%.
+
+  `match_status` repeats the match state on every `odds_change`, so a consumer of the odds topic alone knows the
+  match: `event_status` (`not_started`, `live`, `ended`, `abandoned`, `closed` once settlements are confirmed),
+  `stage`, `reporting` (false while the scout is offline), `score`, `period_scores` with a `period_type`
+  (`regular_period`, `overtime`, `penalties`; the shootout is period 5), a `clock` while a period is on
+  (`match_time`, which stops at the end of the period, `remaining_time_in_period` or `stoppage_time`, and
+  `stoppage_time_announced`) and from kick-off the yellow, red, yellow-red and corner counts.
+
+- **Markets** (10 markets, 23 outcomes):
+
+  | `market_type` | Outcomes | Specifiers | Counts | Settled with scope |
+  |---|---|---|---|---|
+  | `1x2` | home, draw, away | none | 90 minutes + stoppage | `full_time` |
+  | `double_chance` | home_draw, home_away, draw_away | none | 90 minutes + stoppage | `full_time` |
+  | `draw_no_bet` | home, away (`void_factor` 1.0 on a draw) | none | 90 minutes + stoppage | `full_time` |
+  | `total` | over, under | `total`: `1.5`, `2.5`, `3.5` (one market per line) | 90 minutes + stoppage | `market_decided` once enough goals are scored, else `full_time` |
+  | `both_teams_score` | yes, no | none | 90 minutes + stoppage | `market_decided` once both teams scored, else `full_time` |
+  | `ht_1x2` | home, draw, away | none | first half | `half_time` |
+  | `ht_total` | over, under | `total`: `1.5` | first half | `market_decided` or `half_time` |
+  | `to_qualify` | home, away | none | who goes through, after extra time and penalties | `full_time`, `after_extra_time` or `after_penalties` (knockout only) |
+
+  As at most bookmakers, the 90-minute markets ignore extra time and penalties: a knockout match that is 1-1
+  after 90 minutes settles `1x2` as a draw before extra time starts. During extra time only `to_qualify` is
+  offered. Lines are half-goals (`^[0-9]+\.5$`), so a total market can never push. An abandoned match voids
+  every market not yet settled; half-time markets settled before the abandonment keep their result.
+- Prices stay above 1.0 while a market is suspended (DD-08): the last offered price is kept.
+- **Contracts:** [`livegame-event.v2.schema.json`](../schemas/livegame-event.v2.schema.json) and
+  [`liveodds-event.v2.schema.json`](../schemas/liveodds-event.v2.schema.json), with examples of every message
+  type and feed type (including a paged full update, a late kick-off, a deep-coverage delta with several
+  incidents, a clock tick, a correction, a deleted goal, a VAR review and decision, a substitution, an
+  interruption, a scout disconnect and a penalty shootout) and of every odds message (pre-match, handover,
+  changed markets, a late bet-stop reason, betting status, a cancelled market, the closed match, live, confirmed,
+  early, abandoned and penalty settlements, a rollback, cancels with and without a window, a cancel rollback, a
+  fixture change, `alive` and `snapshot_complete`) in [`schemas/examples/v2/`](../schemas/examples/v2/), 43 in all.
+  Contract tests check that every example passes and that 120 broken copies of the examples fail.
+- The shape (a match list, full and delta updates with a header on each, corrections, a match stop; two odds
+  producers with a handover, changed-only odds, settlement certainty, cancels and rollbacks, alive and
+  recovery) follows how live data and odds providers document their feeds; the names and fields here are our own.
+
+**Consequences.**
+- Bronze needs no change: it stores the raw value whatever its shape.
+- Silver parses by `message_type` and `feed_type`, joins the pages of a full update, explodes the `incidents` of
+  every update into one row each, merges the deltas (DD-22) and turns each odds message into one row per outcome.
+- Some rules are too costly to express in JSON Schema and become Silver rules in Phase 8c: an outcome must
+  belong to its market type (`over` only on `total` / `ht_total`), a settlement needs exactly one `won` per
+  market that is not void, the score must equal the sum of the period scores, a full update's incidents must add
+  up to its totals (deep statistics included), a correction or deletion must refer to an incident already
+  received, a `var_decision` must follow a `var_review` of the same incident, every `player_id` must be in the
+  fixture's lineup (on the other team for an own goal), possession must add up to 100, a home team's shots are
+  in the half it attacks, and all pages of a full update must arrive. On the odds topic: after the handover only
+  the live producer prices a fixture, a `confirmed` settlement must match the `live` one that was not rolled back,
+  a rollback or cancel rollback must refer to an earlier settlement or cancel, and a `betstop_reason` must follow
+  a `bet_stop` without a reason.
+- One `odds_change` per update instead of one message per selection, and only with the markets that changed,
+  so Silver must merge them into a market state (DD-22). In play prices move on almost every update, so most
+  messages still carry most markets.
+- A missing `alive` shows a producer outage: the consumer must treat the live prices as stale until the
+  `snapshot_complete` of the recovery.
+- The live-game topic sends both deltas and full updates, so the pipeline must merge partial updates and can
+  still recover from a lost message. Deep-coverage matches send several hundred incidents each, most of them
+  attacks, throw-ins and other open-play events.
+
+## DD-22: Match updates are merged in Silver
+
+**Context.** A `delta` or `delta_update` carries only what changed, so only a full update holds the whole state
+of a match. Gold builds its current state (SCD 1) and its history (SCD 2) from complete rows. The merge could happen
+in Gold, once per Gold table, or once in Silver.
+
+**Decision.** Silver merges. Turning partial updates into complete, clean records is conforming work, which is
+Silver's job; every Gold table then reads the same merged state.
+- `silver.match_events` keeps every valid live-game message (match list, lineups, full updates, deltas,
+  corrections, match stops), deduplicated (DD-06), with the header flattened into columns.
+- `silver.match_state` holds the **complete state after each accepted message**: every field group, plus the
+  sequence of the message each group came from.
+- Merge rules:
+  1. A field group takes its value from the **highest-sequence** message that carries it (DD-07 ordering).
+  2. A full update carries every field group, so it updates all of them at once (its pages are joined first).
+     The header is a field group too: every update sets stage, clock, bet status and coverage.
+  3. A late message never overwrites a group that a higher-sequence message already set, but it still updates
+     a group whose current value comes from a lower sequence.
+  4. Until the first full update of a fixture arrives, the fixed details (teams, competition, scheduled start)
+     are unknown (NULL); Gold shows them as `unknown`. The `match_list` fills them earlier.
+- **Mechanism (DD-24):** a Structured Streaming job with `foreachBatch`. Each micro-batch is merged into a
+  current-state table with Delta `MERGE`, where every field group has its own sequence column and is updated
+  only when the incoming message has a higher sequence for that group:
+
+  ```sql
+  score_home     = CASE WHEN s.score_seq > t.score_seq THEN s.score_home ELSE t.score_home END,
+  score_seq      = greatest(s.score_seq, t.score_seq)
+  ```
+
+  `MERGE` accepts one source row per key, so within a micro-batch the messages of a fixture are first reduced
+  to the newest value per field group. The state after each message is computed with a window over the batch,
+  starting from the stored state, and appended to `silver.match_state`. AUTO CDC was ruled out: it orders whole
+  rows, so a late message could not update only the groups it is newer for (rule 3).
+- **Incidents** get their own table, `silver.match_incidents`, one row per `incident_id`, merged with `MERGE` on
+  `incident_id` and the sequence: an incident in a delta is inserted, a corrected incident in a `delta_update`
+  updates it (the player, goal type and assist), a deleted one is marked deleted (soft delete: `is_deleted`,
+  `deleted_at`, so Gold can count deletions and VAR overturns). Pitch positions are two columns. A full update
+  lists the complete set across its pages: an incident missing from a newer full update is marked deleted, and
+  one missing from Silver is inserted, so a lost delta is repaired here too. A correction or deletion that arrives before its incident (reordered) waits as a row with
+  only the newer fields set, and the incident's fields fill in when it arrives (rule 3 per field).
+- **Lineups** go to `silver.match_lineups`, one row per fixture and `player_id` (position, shirt number,
+  starter). Squads are stable per team, so Gold can build a player dimension from them.
+- **Statistics** are one field group per statistic in `silver.match_state` (a delta carries only the ones that
+  changed). For a `basic` match the deep columns stay NULL.
+- The **match list** goes to `silver.fixture_list` and every `match_stop` closes its fixture there
+  (`stop_reason`, `stopped_at`).
+- **Odds.** An `odds_change` carries only the markets that changed, so Silver also merges the odds:
+  `silver.odds_market_state` holds one row per `market_id` (status, main line, the prices of its outcomes and
+  the producer), merged with `MERGE` on `market_id` and the fixture's sequence like the match state (rule 3).
+  A full set (handover, recovery) replaces every market of the fixture. Every message is also kept as an event:
+  `odds_change_outcomes` (one row per outcome), `bet_stops` (with the reason from a later `betstop_reason`
+  filled in), `bet_settlement_outcomes` (with `certainty`; a `confirmed` row replaces the `live` one),
+  `bet_cancels` and the two rollback tables, and `producer_status` from `alive` and `snapshot_complete`.
+
+**Consequences.**
+- Gold reads complete rows, so its current-state and history logic stays close to contract 1.0.
+- The merge keeps its state in a Delta table, not in hidden streaming state: it can be queried, and a rebuild
+  from Bronze (new checkpoint, empty tables) reproduces it.
+- A lost delta is corrected by the next full update, at the latest at the next stage change.
+- New check for Phase 8e: the merged state of every ended match equals its final full update.
+
+## DD-23: Fresh start for contract 2.0
+
+**Context.** Bronze held more than 1,500 records of contract 1.0, from Confluent Cloud and from Aiven. Contract 1.0
+has no stages, cards, corners, markets, bet stops or settlements, so converting it to 2.0 would mean inventing
+data. The move to Structured Streaming (DD-24) adds a second reason: the new jobs cannot write into tables that
+Lakeflow pipelines own, and deleting a pipeline drops its tables.
+
+**Decision.** Start again from empty tables and empty topics, with version 2.0 data only. Done on 2026-12-29 in
+the `dev` target:
+1. The plain tables that no pipeline owned (`ops.dq_check_results`, `ops.bronze_sports_events_backup`) were
+   dropped with SQL. No archive was kept.
+2. `prevent_destroy` was removed from the Bronze pipeline, then `databricks bundle destroy -t dev` deleted the Job,
+   the three pipelines with their streaming tables and materialized views, the dashboard, the schemas `bronze`,
+   `silver`, `gold` and `ops`, and the bundle's workspace files. `SHOW SCHEMAS` afterwards listed only `default`
+   and `information_schema`.
+3. The topics `sports.livegame.v1` and `sports.liveodds.v1` were deleted and recreated on Aiven with the same
+   settings (2 partitions, replication 2, 7 days retention, cleanup `delete`).
+
+The catalog `sports_odds_dev` and the secret scope stay. The `prod` target was never deployed.
+
+**Consequences.**
+- Every table is rebuilt by the first contract 2.0 run. A version 1.0 record arriving later is quarantined as
+  `unsupported_schema_version` (DD-05); there is no legacy path.
+- The figures in DD-04 to DD-20 (for example 511 = 497 + 7 + 7) describe that earlier data. They remain the record
+  of those phases; the data itself is gone.
+- `kafka_cluster` lineage (DD-17) stays: every new record has the value `aiven`.
+- The contract 1.0 schema files are removed in Phase 8c, together with the version 1.0 Silver code
+  (`src/lakehouse/event_schemas.py`, `rules.py`) whose tests still read them. The producer moved to 2.0 in 8b.
+
+## DD-24: Spark Structured Streaming instead of Lakeflow pipelines
+
+**Context.** Phases 3 to 7 used Lakeflow Declarative Pipelines: streaming tables, AUTO CDC, expectations,
+materialized views and checkpoints managed by the platform. That is little code, but it only runs on Databricks,
+and AUTO CDC orders whole rows, so it cannot apply the per-field merge rule of DD-22. The goal is full control
+over the streaming logic and processing code that also runs on other Spark platforms.
+
+**Decision.**
+- **Engine:** every layer is a PySpark **Structured Streaming** job, run as a task of the Databricks Job on
+  serverless compute, with `Trigger.AvailableNow` (each run processes what is new, then stops, as before).
+- **Checkpoints:** one per stream, in a Unity Catalog Volume, with a path per target and per stream. A checkpoint
+  is never shared or reused.
+- **Writes:**
+  - Bronze: append.
+  - Silver: append for events; `foreachBatch` with Delta `MERGE` for the merged match state (DD-22).
+  - Gold: `foreachBatch` with `MERGE` for current state (SCD 1) and history (SCD 2), ordered by the DD-07 sequence.
+    Metrics are rebuilt by batch steps.
+- **Idempotent batches:** `foreachBatch` can run a batch again after a failure. `MERGE` with key and sequence
+  conditions gives the same result when it runs twice. Appends inside `foreachBatch` use Delta's `txnAppId` /
+  `txnVersion` (batch ID), so a repeated batch is skipped.
+- **Code layout:**
+  - `src/lakehouse/`: transformation functions, DataFrame in and DataFrame out, with no Databricks APIs. Unit-tested
+    with a local Spark session.
+  - Job entry points: one small file per stream. It reads its settings and secrets through a small adapter
+    (Databricks secrets here, environment variables elsewhere), then calls the functions.
+- **Portable functions only** in the processing code. They run on Apache Spark 3.5+ with open-source Delta Lake:
+  - `from_json` instead of `VARIANT` / `try_parse_json`;
+  - the Kafka login module class name comes from configuration, because Databricks uses a shaded name.
+- **What replaces Lakeflow features:**
+  - expectations: the Silver quarantine rules (DD-04, DD-05), fail-fast checks in code, and the DQ task (DD-19);
+  - the pipeline event log: each stream's query progress (input rows, durations, offsets behind latest) is written
+    to an `ops` table.
+- **Platform layer, which stays Databricks:** Jobs, Asset Bundles, Unity Catalog, serverless compute, secrets,
+  the SQL warehouse of the DQ task and the AI/BI dashboard.
+- **Spike first (Phase 8c-0):** a small serverless job on test tables proves `AvailableNow`, a Volume checkpoint,
+  Kafka with SASL, `foreachBatch` and `MERGE` before any layer is rewritten.
+
+**Consequences.**
+- More code to own: checkpoints, merge conditions, SCD 2 logic and progress logging. In exchange, every rule is
+  visible in code and covered by tests.
+- The streaming and merge logic can run on EMR, Dataproc, Kubernetes or a laptop. Only the platform layer
+  changes there: orchestration, catalog and secrets.
+- The decisions that describe Lakeflow mechanics (DD-02, DD-06, DD-07, DD-10, DD-13, DD-16, DD-17) are updated as
+  each layer is rebuilt. The Lakeflow version stays in the git history (PRs #6 to #9).
+- Latency stays triggered, as before; the dashboard shows the state as of the last Job run.
+
+## DD-25: The producer plays matches second by second and paces sending with --speed
+
+**Context.** The first producer moved in 5-minute steps and sent a whole run at once. A real feed has no fixed
+step: odds change every few seconds, the clock goes out every minute, and goals, cards and corners come at random
+moments, each with its own follow-up (a bet stop, the change, the markets reopening). Matches also differ in
+length: stoppage time, and in cup matches extra time and penalties.
+
+**Decision.**
+- **Timeline.** Each match is simulated second by second from a pre-match full update 10 minutes before kick-off
+  to its `match_stop`. A `match_list` of all matches comes first. Everything that happens in one second goes out
+  as one `delta`, like the real feed batches its events. Events happen at rates per 90 minutes (about 2.7 goals, 3.5 yellow cards, 10 corners and
+  rarely a red card per match). A goal sends `bet_stop(goal)`, the score change 3 s later and reopens the markets
+  60 s later. An `odds_change` follows every 5 to 15 s while markets are open, with only the markets that
+  changed. Stoppage time is drawn per period.
+  About half the matches are knockout matches (`--knockout-rate`); a level one goes to 2 x 15 minutes of extra
+  time and, if still level, to a penalty shootout.
+- **Prices** come from a Poisson goal model: the chance of every final score, from the current score and the
+  minutes left, prices every market with a 5% margin. Price and settlement use the same rule per outcome, so they
+  never disagree. A market whose outcome is already certain (over 1.5 after two goals) is suspended.
+- **Odds feed.** Before kick-off the prematch producer sends a `fixture_change` (`new`), the full set of
+  markets and every 2 minutes a small price drift (at most 5%). At kick-off it hands the markets over and the
+  live producer takes over. Most in-play bet stops come without a reason, which follows 4 to 10 s later. A goal
+  that decides an over or "both teams score" market settles it 20 s later (`market_decided`); if VAR then
+  cancels the goal, a `bet_settlement_rollback` reopens it. Each period ends with its markets `deactivated` and
+  a `live` settlement. 5 to 15 minutes after the match the prematch producer confirms every live settlement that
+  was not rolled back and closes the match (`event_status` `closed`). Both producers send `alive` every 10 s.
+- **Incidents** get an ID when they happen; the player of a goal or card (and a goal's type and assist) is added
+  30 to 90 s later as a correction (`delta_update`). Every period starts with a `kick_off` incident. About four times a match, a dangerous attack stops bets (`possible_goal`)
+  without a goal.
+- **Players.** Each team has a fixed synthetic squad of 18 (built from the team name, so the same team has the
+  same `player_id`s in every run), sent as a `lineup` before kick-off. The producer tracks who is on the pitch:
+  a forward scores more often than a defender, a sent-off player leaves, a second yellow goes to a player who is
+  already booked, and 3 to 5 substitutions per team come between minutes 55 and 85, in 2 or 3 windows
+  (sometimes one at half time, one more in extra time).
+- **More match events**, at rates per match:
+  - a penalty (about 0.27): `bet_stop(penalty)` and `penalty_awarded`, the kick a minute later, scored 78% of
+    the time (a goal with `goal_type = penalty`) or `penalty_missed`;
+  - VAR (in matches with a video referee, `--var-rate`, 0.8): reviews 10% of goals (and every goal it cancels),
+    15% of straight red cards and 25% of penalties, as a `var_review` and a `var_decision` about a minute later;
+    an overturned incident is then deleted;
+  - an interruption (`--interruption-rate`, 0.15 of matches): `bet_stop(match_interrupted)`, stage
+    `interrupted` with a reason, play goes on 2 to 6 minutes later with the clock where it stopped;
+  - added time is announced in the header when the clock reaches 45:00 or 90:00, and the referee plays up to
+    45 seconds beyond it;
+  - a late kick-off (`--delay-rate`, 0.1 of matches): stage `delayed` for 5 to 15 minutes, with pre-match prices
+    going on;
+  - in a shootout, every kick is an incident with its taker, scored or missed.
+- **Coverage and context.** Half of the matches have deep coverage (`--deep-coverage-rate`): they also send the
+  events of open play at rates per team per 90 minutes (about 50 attacks, 45 dangerous attacks, 40 ball safe, 22
+  throw-ins, 11 free kicks, 8 goal kicks, 3 shots on target, 5 off target, 3.5 blocked, 2 offsides and an
+  injury), with a pitch position for shots, free kicks, corners and penalties, and possession every minute.
+  Each match draws its weather, pitch condition, attendance and kick-off team, whether it is followed at the
+  venue or on TV (deep matches always at the venue), its expected latency, whether VAR is used, and whether its
+  coverage is confirmed before kick-off.
+- **Scenarios** that are valid data but test the pipeline, listed in the `synthetic-fault` header like the
+  invalid faults:
+
+  | Scenario | Option | What the pipeline must handle |
+  |---|---|---|
+  | VAR deletes a goal | `--goal-cancel-rate` (0.05) | A deletion that lowers the score |
+  | A card entered by mistake | `--card-delete-rate` (0.03) | A deletion of a card |
+  | Recovery update | `--recovery-rate` | A full state in the middle of a half |
+  | Odds producer down for 40 to 90 s | `--producer-down-rate` (chance per run) | No `alive` and no live odds; then `alive` with `subscribed` false, a full `odds_change` per fixture and a `snapshot_complete`. Bets stay stopped meanwhile |
+  | Wrong prices for 30 to 90 s | `--incorrect-odds-rate` (share of matches) | The `1x2` prices are reversed, then corrected, and a `bet_cancel` (`incorrect_odds`) voids the bets of that window. In 30% of cases the cancel is widened 2 to 5 minutes later: a `bet_cancel_rollback` and a cancel of the whole market |
+  | Goal entered late | `--late-goal-rate` (share of goals) | The feed learns of a goal 15 to 30 s after it happened; the bets taken in that window are cancelled (`goal_entered_late`) |
+  | Scout offline for 2 to 5 minutes | `--scout-disconnect-rate` | Bets stop (`feed_health`) and the header says the scout is offline; no data, then late updates (old `recorded_at` and `match_clock`) and a recovery full update |
+  | Abandoned match | `--abandon-rate` | Every open market void |
+- **Event time and send time are separate.** `provider_event_time` is the simulated time at which the feed
+  published the message (for a held update: the reconnect time; its `recorded_at` keeps the moment it
+  happened). `--speed` only decides when the producer hands a message to Kafka: `0` sends everything at once
+  (tests, backfills), `1` sends in real time (a run takes two to three hours, confirmations included), `10` sends ten times faster. Late
+  and reordered records are sent as soon as their turn comes.
+
+**Consequences.**
+- About 550 to 600 odds messages per match (most of them `odds_change`, about 3 KB each), 250 to 500 live-game
+  messages (a deep-coverage match adds about 600 deltas for its open-play events, and its full updates run to 2
+  or 3 pages), and an `alive` every 10 s per producer for the whole run: about 5,500 to 6,000 messages and 8 to
+  10 MB for the default 4 matches.
+- The lakehouse gets a player dimension, VAR and penalty facts, substitutions, interruptions with a reason, shot
+  maps and attack pressure for deep matches, and feed-quality facts from the header (latency, coverage source),
+  all from the same two topics.
+- With `--speed` above 1, event times run ahead of the wall clock. That is fine for the lakehouse, which measures
+  lateness and latency on Kafka time (DD-12).
+- The Databricks jobs run on a schedule (DD-24), so a paced run shows up on the dashboard in steps, as of the last
+  job run.

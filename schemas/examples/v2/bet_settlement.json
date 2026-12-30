@@ -1,0 +1,80 @@
+{
+  "event_id": "ba5d3e20-160a-4d25-8f70-473279ec34c7",
+  "event_type": "liveodds",
+  "message_type": "bet_settlement",
+  "schema_version": "2.0",
+  "fixture_id": "fx-20261229T145000-0001",
+  "provider_event_time": "2026-12-29T16:53:17.004Z",
+  "producer_sequence": 1150,
+  "producer": "live",
+  "settlement_scope": "full_time",
+  "certainty": "live",
+  "markets": [
+    {
+      "market_id": "fx-20261229T145000-0001-double_chance",
+      "market_type": "double_chance",
+      "specifiers": {},
+      "outcomes": [
+        {"outcome_id": "fx-20261229T145000-0001-double_chance-home_draw", "outcome": "home_draw", "result": "won"},
+        {"outcome_id": "fx-20261229T145000-0001-double_chance-home_away", "outcome": "home_away", "result": "lost"},
+        {"outcome_id": "fx-20261229T145000-0001-double_chance-draw_away", "outcome": "draw_away", "result": "won"}
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0001-draw_no_bet",
+      "market_type": "draw_no_bet",
+      "specifiers": {},
+      "void_reason": "draw",
+      "outcomes": [
+        {
+          "outcome_id": "fx-20261229T145000-0001-draw_no_bet-home",
+          "outcome": "home",
+          "result": "lost",
+          "void_factor": 1.0
+        },
+        {
+          "outcome_id": "fx-20261229T145000-0001-draw_no_bet-away",
+          "outcome": "away",
+          "result": "lost",
+          "void_factor": 1.0
+        }
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0001-total-1.5",
+      "market_type": "total",
+      "specifiers": {"total": "1.5"},
+      "outcomes": [
+        {"outcome_id": "fx-20261229T145000-0001-total-1.5-over", "outcome": "over", "result": "lost"},
+        {"outcome_id": "fx-20261229T145000-0001-total-1.5-under", "outcome": "under", "result": "won"}
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0001-total-2.5",
+      "market_type": "total",
+      "specifiers": {"total": "2.5"},
+      "outcomes": [
+        {"outcome_id": "fx-20261229T145000-0001-total-2.5-over", "outcome": "over", "result": "lost"},
+        {"outcome_id": "fx-20261229T145000-0001-total-2.5-under", "outcome": "under", "result": "won"}
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0001-total-3.5",
+      "market_type": "total",
+      "specifiers": {"total": "3.5"},
+      "outcomes": [
+        {"outcome_id": "fx-20261229T145000-0001-total-3.5-over", "outcome": "over", "result": "lost"},
+        {"outcome_id": "fx-20261229T145000-0001-total-3.5-under", "outcome": "under", "result": "won"}
+      ]
+    },
+    {
+      "market_id": "fx-20261229T145000-0001-both_teams_score",
+      "market_type": "both_teams_score",
+      "specifiers": {},
+      "outcomes": [
+        {"outcome_id": "fx-20261229T145000-0001-both_teams_score-yes", "outcome": "yes", "result": "lost"},
+        {"outcome_id": "fx-20261229T145000-0001-both_teams_score-no", "outcome": "no", "result": "won"}
+      ]
+    }
+  ]
+}
